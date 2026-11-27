@@ -164,6 +164,7 @@ async def test_model_abstention_and_pending_human_confirmation_survive_restart(
                 tool.safety_assessment is not None
                 and not tool.safety_assessment.approved
             )
+            assert tool.safety_assessment.diagnostic == "explicit_unsafe"
             assert tool.authorized is None
             assert execution_probe.calls == []
         assert generate.await_count == 1
@@ -197,6 +198,7 @@ async def test_model_abstention_and_pending_human_confirmation_survive_restart(
                 tool.safety_assessment is not None
                 and not tool.safety_assessment.approved
             )
+            assert tool.safety_assessment.diagnostic == "explicit_unsafe"
             assert tool.outcome.kind == "completed"
             result = connect.ToolResultMessage.model_validate(tool.outcome.result)
             assert result.is_error is not human_approves

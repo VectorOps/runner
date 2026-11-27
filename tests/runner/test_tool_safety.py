@@ -69,6 +69,9 @@ def response(text: str) -> connect.AssistantMessage:
         {"timeout_seconds": float("nan")},
         {"timeout_seconds": "5"},
         {"timeout_seconds": True},
+        {"max_output_tokens": 0},
+        {"max_output_tokens": "256"},
+        {"max_output_tokens": True},
         {"prompt": ""},
         {"prompt": " \n "},
         {"unexpected": True},
@@ -84,12 +87,16 @@ def test_defaults_and_assessment_validation() -> None:
     assert settings.enabled is False
     assert settings.profile == "weak"
     assert settings.timeout_seconds == 5
+    assert settings.max_output_tokens == 256
     assert settings.prompt == tool_safety.DEFAULT_PROMPT
     saved = assessment()
     assert tool_safety.Assessment.model_validate_json(saved.model_dump_json()) == saved
+    assert "diagnostic" not in saved.model_dump()
     for values in (
         {"approved": "true"},
         {"approved": True, "failure": "model_error"},
+        {"approved": True, "diagnostic": "explicit_unsafe"},
+        {"approved": False, "diagnostic": "arbitrary data"},
         {"configuration_digest": "invalid"},
         {"input_digest": "invalid"},
         {"kind": "other"},
@@ -189,6 +196,7 @@ async def test_custom_prompt_profile_live_settings_and_digests(tmp_path: Path) -
             "profile": "safety",
             "prompt": "Custom {policy}",
             "timeout_seconds": 2,
+            "max_output_tokens": 1024,
         },
     )
     second = await assessor.assess(call({}), definition())
@@ -199,6 +207,7 @@ async def test_custom_prompt_profile_live_settings_and_digests(tmp_path: Path) -
     options = llm.generate.call_args.kwargs
     assert options["system_prompt"].startswith("Custom {policy}\n\n")
     assert options["profile"] == "safety" and options["timeout"] == 2
+    assert options["max_output_tokens"] == 1024
     await project.configuration.set("llm.model", "new-model")
     third = await assessor.assess(call({"path": "other"}), definition())
     assert third is not None
@@ -275,6 +284,7 @@ async def test_model_failure_abstains_without_storing_exception(
     )
     assert result is not None and result.failure == "model_error"
     assert not result.approved
+    assert result.diagnostic == ("timeout" if isinstance(error, TimeoutError) else None)
     assert "private failure" not in result.model_dump_json()
 
 
@@ -306,6 +316,7 @@ async def test_total_deadline_and_cancellation(tmp_path: Path, cancel: bool) -> 
     else:
         result = await asyncio.wait_for(task, 1)
         assert result is not None and result.failure == "model_error"
+        assert result.diagnostic == "timeout"
 
 
 async def test_split_token_and_injected_call_instructions_do_not_approve(

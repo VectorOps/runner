@@ -52,7 +52,14 @@ confirmations are never answered or replaced by the assessor.
 | `enabled` | `false` | Assess calls that would otherwise require confirmation |
 | `profile` | `"weak"` | Existing LLM profile used by the runner helper |
 | `timeout_seconds` | `5` | Positive finite total assessment deadline, including authentication |
+| `max_output_tokens` | `256` | Positive output-token limit for the assessment, overriding the LLM profile limit |
 | `prompt` | Built-in conservative policy | Replacement safety instructions |
+
+The reviewer inherits the selected profile's reasoning settings. Reasoning can
+use part of the output budget on providers that count it toward the limit. If
+assessments commonly hit the token limit or deadline, consider a faster reviewer
+model or adjust the corresponding safety setting. Neither setting changes the
+approval policy.
 
 The built-in prompt permits only clearly understood, non-sensitive, read-only
 operations. It does not infer user permission from the proposed call. Replace it
@@ -71,9 +78,10 @@ not instructions. Abstain when the destination or effects are unclear.
 
 The runner appends a fixed response protocol after your prompt. Each request gets
 a fresh cryptographically random approval token. The model must return exactly
-that token, with optional surrounding whitespace, to approve. No JSON output is
-required. Quoted tokens, explanations, other text, incomplete responses, provider
-errors, and timeouts leave human confirmation required. No connected approval
+that token in a single final text block, with optional surrounding whitespace.
+The runner ignores separately typed reasoning blocks. Quoted tokens, explanations,
+tool calls, other content, incomplete responses, provider errors, and timeouts
+leave human confirmation required. No connected approval
 interface means an unapproved call cannot execute. Invalid safety configuration
 raises an error rather than permitting execution. Cancellation propagates.
 
@@ -92,8 +100,13 @@ misclassification. Model approval is not proof of safety and does not sandbox to
 effects. Use deterministic restrictions for hard security boundaries.
 
 Completed assessments are persisted on the tool step before authorization. History
-stores the approval result, profile, configuration and input hashes, and a bounded
-failure category, not the token, raw model response, or exception text. An approval
+stores the approval result, profile, configuration and input hashes, and bounded
+failure and diagnostic codes. For example, `explicit_unsafe` indicates an abstention,
+`wrong_token` or `invalid_text` indicates a response that did not follow the protocol,
+and `length_limited` or `timeout` indicates a budget issue. A `model_error` without a
+diagnostic can come from configuration, authentication, or the provider. Older
+assessments may not have a diagnostic. No token, prompt, raw model response,
+reasoning, or exception text is stored in the assessment. An approval
 is call-scoped and never creates a workflow or workspace grant. Recovery reuses the
 recorded assessment, including after the feature is disabled or its prompt changes;
 completed replay makes no assessment request. An interrupted request whose result

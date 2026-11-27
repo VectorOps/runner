@@ -10,6 +10,16 @@ from vectorops.runner.api.llm import configuration, models
 from vectorops.runner.authentication.service import AuthenticationService
 from vectorops.runner.runner.project import Configuration
 
+ResponseFailure = typing.Literal[
+    "unexpected_tool_call", "length_limited", "incomplete_response"
+]
+
+
+class RunnerLLMResponseError(models.LLMResponseError):
+    def __init__(self, reason: ResponseFailure) -> None:
+        self.reason = reason
+        super().__init__(f"unsuccessful runner LLM response: {reason}")
+
 
 class RunnerLLM:
     def __init__(
@@ -54,10 +64,12 @@ class RunnerLLM:
                 request,
                 options=connect.RequestOptions(timeout=settings.timeout, auth=auth),
             )
-        if response.finish_reason != "stop" or any(
+        if response.finish_reason == "tool_call" or any(
             block.type == "tool_call" for block in response.content
         ):
-            raise models.LLMResponseError(
-                f"unsuccessful runner LLM response: {response.finish_reason}"
-            )
+            raise RunnerLLMResponseError("unexpected_tool_call")
+        if response.finish_reason == "length":
+            raise RunnerLLMResponseError("length_limited")
+        if response.finish_reason != "stop":
+            raise RunnerLLMResponseError("incomplete_response")
         return response

@@ -41,6 +41,18 @@ _SENSITIVE_TEXT: typing.Final = re.compile(
     re.IGNORECASE,
 )
 _URL: typing.Final = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"<>]+", re.IGNORECASE)
+_TOKEN: typing.Final = re.compile(r"SAFE_[0-9a-f]{64}")
+
+AssessmentFailure = typing.Literal["model_error", "sensitive_input", "input_too_large"]
+TextDiagnostic = typing.Literal[
+    "explicit_unsafe", "wrong_token", "invalid_text", "unexpected_content"
+]
+AssessmentDiagnostic = typing.Union[
+    TextDiagnostic,
+    typing.Literal[
+        "unexpected_tool_call", "length_limited", "incomplete_response", "timeout"
+    ],
+]
 
 
 class Settings(pydantic.BaseModel):
@@ -51,6 +63,7 @@ class Settings(pydantic.BaseModel):
     timeout_seconds: float = pydantic.Field(
         default=5, gt=0, allow_inf_nan=False, strict=True
     )
+    max_output_tokens: int = pydantic.Field(default=256, gt=0, strict=True)
     prompt: str = pydantic.Field(default=DEFAULT_PROMPT, min_length=1)
 
     @pydantic.field_validator("prompt", mode="after")
@@ -69,13 +82,14 @@ class Assessment(pydantic.BaseModel):
     profile: str = pydantic.Field(min_length=1, pattern=r"^\S+$")
     configuration_digest: str = pydantic.Field(pattern=r"^[0-9a-f]{64}$")
     input_digest: str = pydantic.Field(pattern=r"^[0-9a-f]{64}$")
-    failure: typing.Optional[
-        typing.Literal["model_error", "sensitive_input", "input_too_large"]
-    ] = None
+    failure: typing.Optional[AssessmentFailure] = None
+    diagnostic: typing.Optional[AssessmentDiagnostic] = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @pydantic.model_validator(mode="after")
     def validate_failure(self) -> typing.Self:
-        if self.approved and self.failure is not None:
+        if self.approved and (self.failure is not None or self.diagnostic is not None):
             raise ValueError("failed safety assessments cannot approve calls")
         return self
 
@@ -131,6 +145,29 @@ def _sensitive(value: pydantic.JsonValue) -> bool:
     return False
 
 
+def _text_diagnostic(
+    response: connect.AssistantMessage, token: str
+) -> typing.Optional[TextDiagnostic]:
+    """Ignore typed reasoning metadata; require a single, exact final text block."""
+    texts: list[str] = []
+    for block in response.content:
+        if block.type == "reasoning":
+            continue
+        if block.type != "text" or block.protocol_meta.get(
+            "openai_message_phase"
+        ) not in (None, "final_answer"):
+            return "unexpected_content"
+        texts.append(block.text)
+    if len(texts) != 1:
+        return "invalid_text"
+    text = texts[0].strip()
+    if text == token:
+        return None
+    if text == "UNSAFE":
+        return "explicit_unsafe"
+    return "wrong_token" if _TOKEN.fullmatch(text) else "invalid_text"
+
+
 class SafetyAssessor:
     def __init__(self, configuration: Configuration, llm: RunnerLLM) -> None:
         self._configuration = configuration
@@ -140,6 +177,8 @@ class SafetyAssessor:
         self, call: tool_policy.ToolCall, definition: connect.ToolSpec
     ) -> typing.Optional[Assessment]:
         """Require an exact one-time token; abstain on model errors or sensitive input."""
+        from vectorops.runner.runner.llm import RunnerLLMResponseError
+
         settings = self._configuration.get_validated("tools.safety", Settings)
         if not settings.enabled:
             return None
@@ -155,9 +194,8 @@ class SafetyAssessor:
             )
         )
         approved = False
-        failure: typing.Optional[
-            typing.Literal["model_error", "sensitive_input", "input_too_large"]
-        ] = None
+        failure: typing.Optional[AssessmentFailure] = None
+        diagnostic: typing.Optional[AssessmentDiagnostic] = None
         if len(text.encode()) > _MAX_INPUT_BYTES:
             failure = "input_too_large"
         elif _sensitive(_input_payload(call, definition)):
@@ -178,14 +216,20 @@ class SafetyAssessor:
                         system_prompt=instruction,
                         profile=settings.profile,
                         timeout=settings.timeout_seconds,
-                        max_output_tokens=256,
+                        max_output_tokens=settings.max_output_tokens,
                     )
-                approved = all(block.type == "text" for block in response.content) and (
-                    "\n".join(
-                        block.text for block in response.content if block.type == "text"
-                    ).strip()
-                    == token
-                )
+                diagnostic = _text_diagnostic(response, token)
+                approved = diagnostic is None
+            except RunnerLLMResponseError as exc:
+                failure = "model_error"
+                diagnostic = exc.reason
+            except TimeoutError:
+                failure = "model_error"
+                diagnostic = "timeout"
+            except connect.ConnectError as exc:
+                failure = "model_error"
+                if exc.error.code == "timeout":
+                    diagnostic = "timeout"
             except Exception:
                 failure = "model_error"
         return Assessment(
@@ -194,4 +238,5 @@ class SafetyAssessor:
             configuration_digest=configuration_digest,
             input_digest=_digest(text),
             failure=failure,
+            diagnostic=diagnostic,
         )
