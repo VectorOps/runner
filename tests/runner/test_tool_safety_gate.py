@@ -1,10 +1,12 @@
 from dataclasses import replace
 import hashlib
 import json
+from typing import Optional
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+import connect
 
 from tests.runner import test_tool_authorization as gate
 from tests.runner.test_tool_safety import assessment
@@ -33,17 +35,46 @@ def recovered_assessment(approved: bool) -> tool_safety.Assessment:
     )
 
 
+class BoundedBinding(gate.Binding):
+    safety_capability: tool_safety.ApprovalCapability = "bounded"
+
+
+def reviewer(result: tool_safety.Assessment) -> Mock:
+    assessor = Mock(spec=tool_safety.Assessor)
+    assessor.enabled.return_value = True
+
+    async def assess(
+        call: tool_policy.ToolCall,
+        definition: connect.ToolSpec,
+        *,
+        review: Optional[tool_safety.ReviewContext],
+    ) -> tool_safety.Assessment:
+        assert review is not None
+        return result.model_copy(
+            update={
+                "capability": review.capability,
+                "input_digest": tool_safety._review_digest(
+                    tool_safety._input_text(call, definition), review
+                ),
+            }
+        )
+
+    assessor.assess = AsyncMock(side_effect=assess)
+    return assessor
+
+
 @pytest.mark.parametrize("approved", [True, False])
 async def test_assessment_is_persisted_before_authorization_or_human_wait(
     approved: bool,
 ) -> None:
-    result = assessment(approved)
-    assessor = Mock(spec=tool_safety.Assessor)
-    assessor.assess = AsyncMock(return_value=result)
+    result = assessment(approved).model_copy(
+        update={"diagnostic": None if approved else "confirmation_required"}
+    )
+    assessor = reviewer(result)
     trace: list[str] = []
 
     async def record(value: tool_safety.Assessment) -> None:
-        assert value == result
+        assert value.approved == result.approved and value.capability == "bounded"
         trace.append("assessment")
 
     async def authorize() -> None:
@@ -62,7 +93,7 @@ async def test_assessment_is_persisted_before_authorization_or_human_wait(
     service = tool_authorization.ToolAuthorizationService(
         gate.data(tool_policy.ApprovalSettings), safety=assessor
     )
-    decision = await service.authorize(context, gate.Binding(), gate.request())
+    decision = await service.authorize(context, BoundedBinding(), gate.request())
     assert decision.error is None and decision.rule_id is None
     assert trace == (
         ["assessment", "authorization"]
@@ -134,6 +165,7 @@ async def test_recovered_approval_is_bound_to_original_call(change: str) -> None
 )
 async def test_assessor_cannot_override_existing_authority(path: str) -> None:
     assessor = Mock(spec=tool_safety.Assessor)
+    assessor.enabled.return_value = path not in {"approve_all", "allow_rule"}
     assessor.assess = AsyncMock(side_effect=AssertionError("unexpected assessment"))
     store = gate.data(
         lambda: tool_policy.ApprovalSettings(approve_all=path == "approve_all")
@@ -175,8 +207,7 @@ async def test_assessor_cannot_override_existing_authority(path: str) -> None:
 async def test_assessment_storage_failure_prevents_execution_and_human_request(
     missing: bool,
 ) -> None:
-    assessor = Mock(spec=tool_safety.Assessor)
-    assessor.assess = AsyncMock(return_value=assessment())
+    assessor = reviewer(assessment())
     box = Mock(spec=mailbox.Mailbox)
     box.existing = AsyncMock(return_value=None)
     persist = AsyncMock()
@@ -197,6 +228,7 @@ async def test_assessment_storage_failure_prevents_execution_and_human_request(
 
 async def test_disabled_assessor_preserves_human_confirmation() -> None:
     assessor = Mock(spec=tool_safety.Assessor)
+    assessor.enabled.return_value = False
     assessor.assess = AsyncMock(return_value=None)
     box = Mock(spec=mailbox.Mailbox)
     box.existing = AsyncMock(return_value=None)
@@ -212,3 +244,107 @@ async def test_disabled_assessor_preserves_human_confirmation() -> None:
     assert result.error is not None
     box.wait.assert_awaited_once()
     record.assert_not_awaited()
+
+
+@pytest.mark.parametrize("grant", ["approve_all", "allow_rule"])
+@pytest.mark.parametrize(
+    "diagnostic", ["explicit_unsafe", "invalid_text", "timeout", None]
+)
+async def test_review_cannot_be_bypassed_by_grants(
+    grant: str, diagnostic: Optional[str]
+) -> None:
+    store = gate.data(
+        lambda: tool_policy.ApprovalSettings(approve_all=grant == "approve_all")
+    )
+    if grant == "allow_rule":
+        store.rules.return_value = [
+            tool_policy.ScopedRule(
+                scope="workspace",
+                rule=tool_policy.AuthorizationRule(
+                    id=uuid4(), tool_name="test", decision="approve"
+                ),
+            )
+        ]
+    box = Mock(spec=mailbox.Mailbox)
+    box.existing = AsyncMock(return_value=None)
+    box.wait = AsyncMock(return_value={"decision": "approve"})
+    persist = AsyncMock()
+    record = AsyncMock()
+    context = replace(gate.context(persist, box=box), persist_safety_assessment=record)
+    assessor = reviewer(
+        assessment(diagnostic is None).model_copy(update={"diagnostic": diagnostic})
+    )
+    service = tool_authorization.ToolAuthorizationService(store, safety=assessor)
+    result = await service.authorize(context, gate.Binding(), gate.request())
+    assert (result.error is None) is (diagnostic is None)
+    assert box.wait.await_count == int(diagnostic is None)
+    assert persist.await_count == int(diagnostic is None)
+    record.assert_awaited_once()
+    assessor.assess.assert_awaited_once()
+
+
+async def test_mandatory_human_binding_cannot_be_auto_approved() -> None:
+    binding = BoundedBinding()
+    binding.approval = tool_authorization.ToolApproval(require_human=True)
+    box = Mock(spec=mailbox.Mailbox)
+    box.existing = AsyncMock(return_value=None)
+    box.wait = AsyncMock(return_value={"decision": "deny"})
+    assessor = reviewer(assessment())
+    service = tool_authorization.ToolAuthorizationService(
+        gate.data(lambda: tool_policy.ApprovalSettings(approve_all=True)),
+        safety=assessor,
+    )
+    result = await service.authorize(
+        gate.context(AsyncMock(), box=box), binding, gate.request()
+    )
+    assert result.error is not None
+    box.wait.assert_awaited_once()
+    assessor.assess.assert_not_called()
+
+
+async def test_workspace_denial_wins_over_workflow_grant_during_review() -> None:
+    store = gate.data(lambda: tool_policy.ApprovalSettings(approve_all=True))
+    store.rules.return_value = [
+        tool_policy.ScopedRule(
+            scope="workspace",
+            rule=tool_policy.AuthorizationRule(
+                id=uuid4(), tool_name="test", decision="deny"
+            ),
+        ),
+        tool_policy.ScopedRule(
+            scope="workflow",
+            rule=tool_policy.AuthorizationRule(
+                id=uuid4(), tool_name="test", decision="approve"
+            ),
+        ),
+    ]
+    assessor = reviewer(assessment())
+    service = tool_authorization.ToolAuthorizationService(store, safety=assessor)
+    result = await service.authorize(
+        gate.context(AsyncMock()), BoundedBinding(), gate.request()
+    )
+    assert result.error is not None
+    assert result.rule_id == store.rules.return_value[0].rule.id
+    assessor.assess.assert_not_awaited()
+
+
+async def test_recorded_block_survives_disabling_review() -> None:
+    assessor = reviewer(
+        assessment(False).model_copy(update={"diagnostic": "explicit_unsafe"})
+    )
+    store = gate.data(lambda: tool_policy.ApprovalSettings(approve_all=True))
+    service = tool_authorization.ToolAuthorizationService(store, safety=assessor)
+    persist = AsyncMock()
+    record = AsyncMock()
+    context = replace(gate.context(persist), persist_safety_assessment=record)
+    assert (
+        await service.authorize(context, BoundedBinding(), gate.request())
+    ).error is not None
+    saved = record.call_args.args[0]
+    assessor.enabled.return_value = False
+    restored = replace(context, safety_assessment=saved)
+    result = await service.authorize(restored, BoundedBinding(), gate.request())
+    assert result.error is not None and "blocked by safety" in str(result.error)
+    assessor.assess.assert_awaited_once()
+    record.assert_awaited_once()
+    persist.assert_not_awaited()

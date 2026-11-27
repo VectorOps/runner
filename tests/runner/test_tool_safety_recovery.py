@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 from typing import Union
 from unittest.mock import AsyncMock, patch
@@ -142,7 +143,7 @@ async def test_completed_assessment_survives_interruption_before_authorization(
 async def test_model_abstention_and_pending_human_confirmation_survive_restart(
     workspace: Path, execution_probe: ExecutionProbe, human_approves: bool
 ) -> None:
-    generate = AsyncMock(return_value=safety.response("UNSAFE"))
+    generate = AsyncMock(return_value=safety.response("ASK"))
     with patch.object(RunnerLLM, "generate", generate):
         async with client.embedded(workspace) as connection:
             await connection.set_configuration(
@@ -164,7 +165,7 @@ async def test_model_abstention_and_pending_human_confirmation_survive_restart(
                 tool.safety_assessment is not None
                 and not tool.safety_assessment.approved
             )
-            assert tool.safety_assessment.diagnostic == "explicit_unsafe"
+            assert tool.safety_assessment.diagnostic == "confirmation_required"
             assert tool.authorized is None
             assert execution_probe.calls == []
         assert generate.await_count == 1
@@ -198,7 +199,7 @@ async def test_model_abstention_and_pending_human_confirmation_survive_restart(
                 tool.safety_assessment is not None
                 and not tool.safety_assessment.approved
             )
-            assert tool.safety_assessment.diagnostic == "explicit_unsafe"
+            assert tool.safety_assessment.diagnostic == "confirmation_required"
             assert tool.outcome.kind == "completed"
             result = connect.ToolResultMessage.model_validate(tool.outcome.result)
             assert result.is_error is not human_approves
@@ -224,6 +225,74 @@ async def test_failed_assessment_write_prevents_tool_execution(
         with pytest.raises(AuthorizationPersistenceError):
             await runner.run("safety:main", workflow_id="root")
     assert execution_probe.calls == []
+
+
+@pytest.mark.parametrize("workflow_tool", [False, True])
+async def test_explicit_safety_block_cannot_reach_tool_or_prompt(
+    runner: WorkflowRunner,
+    execution_probe: ExecutionProbe,
+    workflow_tool: bool,
+) -> None:
+    project = await runner.project()
+    await project.configuration.set("tools.approval.approve_all", True)
+    await project.configuration.set("tools.safety.enabled", True)
+    with patch.object(
+        RunnerLLM, "generate", AsyncMock(return_value=safety.response("UNSAFE"))
+    ) as generate:
+        result = await runner.run("safety:main", input={"workflow_tool": workflow_tool})
+    message = connect.ToolResultMessage.model_validate(result)
+    assert message.is_error and "blocked by safety" in message.content[0].text
+    assert execution_probe.calls == []
+    generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("listing", [False, True])
+@pytest.mark.parametrize("swap", [False, True])
+async def test_model_approved_file_tools_enforce_scope_at_open(
+    workspace: Path,
+    tmp_path: Path,
+    listing: bool,
+    swap: bool,
+) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    name = "docs" if listing else "README.md"
+    path = target / name
+    neighbor = tmp_path / "outside"
+    if listing:
+        path.mkdir()
+        (path / "example.md").touch()
+        neighbor.mkdir()
+        (neighbor / "outside-example.md").touch()
+    else:
+        path.write_text("inside fixture")
+        neighbor.write_text("outside fixture")
+    (workspace / "config.toml").write_text(
+        f"[environment]\nkind = 'local'\nbase_project_path = {json.dumps(str(target))}\n"
+    )
+    runner = WorkflowRunner(workspace, MemoryHistory())
+    project = await runner.project()
+    await project.configuration.set("tools.safety.enabled", True)
+
+    async def review(
+        message: connect.UserMessage, *, system_prompt: str, **options: object
+    ) -> connect.AssistantMessage:
+        assert '"capability": "project_read"' in system_prompt
+        assert str(target) not in system_prompt
+        if swap:
+            path.rename(target / "original")
+            path.symlink_to(neighbor)
+        return await approve(message, system_prompt=system_prompt, **options)
+
+    with patch.object(RunnerLLM, "generate", AsyncMock(side_effect=review)) as generate:
+        result = await runner.run(
+            "safety:read", input={"path": name, "listing": listing}
+        )
+    message = connect.ToolResultMessage.model_validate(result)
+    assert message.is_error is swap
+    assert "outside fixture" not in message.model_dump_json()
+    assert "outside-example.md" not in message.model_dump_json()
+    generate.assert_awaited_once()
 
 
 @pytest.mark.parametrize("approved", [True, False])

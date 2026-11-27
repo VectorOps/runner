@@ -1,6 +1,8 @@
 """Bounded directory listing using local filesystem APIs."""
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 from pathlib import PurePosixPath
 import stat
@@ -34,12 +36,26 @@ def list_files_tool(
         target = environment(ctx)
         paths.check_limit(request.limit, target.config.max_list_entries)
 
+        @contextmanager
+        def open_directory() -> Iterator[Iterator[os.DirEntry[str]]]:
+            if ctx.project_read_only:
+                with paths.open_project_read(
+                    target.root, request.path, directory=True
+                ) as fd:
+                    with os.scandir(fd) as iterator:
+                        yield iterator
+            else:
+                with os.scandir(
+                    paths.resolve_path(target.root, request.path, allow_external=True)
+                ) as iterator:
+                    yield iterator
+
         def listing() -> models.ListResult:
             entries: list[models.FileInfo] = []
-            with os.scandir(
-                paths.resolve_path(target.root, request.path, allow_external=True)
-            ) as iterator:
+            with open_directory() as iterator:
                 for entry in iterator:
+                    if ctx.project_read_only and not paths.project_readable(entry.name):
+                        continue
                     if len(entries) == request.limit:
                         return models.ListResult(entries=entries, truncated=True)
                     metadata = entry.stat(follow_symlinks=False)
@@ -77,4 +93,5 @@ def list_files_tool(
         invoke,
         approval=approval,
         contextual_auth_context=auth_context,
+        safety_capability="project_read",
     )

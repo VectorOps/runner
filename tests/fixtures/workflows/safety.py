@@ -1,10 +1,12 @@
-from typing import Optional
+from typing import Literal, Optional
 
 import connect
 import pydantic
 
 from tests.fixtures import probe
 from vectorops.runner.api import composition, tools
+from vectorops.runner.api.builtin_tools.list_files import list_files_tool
+from vectorops.runner.api.builtin_tools.read_file import read_file_tool
 from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.runner.context import WorkflowExecutionContext
 
@@ -43,6 +45,10 @@ class WorkflowTool(tools.WorkflowToolBinding):
     def approval(self) -> Optional[tools.ToolApproval]:
         return None
 
+    @property
+    def safety_capability(self) -> Literal["bounded"]:
+        return "bounded"
+
     def validate(self, arguments: dict[str, pydantic.JsonValue]) -> None:
         Arguments.model_validate(arguments)
 
@@ -63,9 +69,27 @@ async def main(
                 WorkflowTool()
                 if workflow_tool
                 else tools.Tool(
-                    "inspect", "Inspect a public resource", Arguments, execute
+                    "inspect",
+                    "Inspect a public resource",
+                    Arguments,
+                    execute,
+                    safety_capability="bounded",
                 )
             ),
             connect.ToolCallBlock(id="inspect", name="inspect", arguments={"value": 1}),
+        )
+    ).model_dump(mode="json")
+
+
+async def read(
+    ctx: WorkflowExecutionContext, path: str, listing: bool = False
+) -> pydantic.JsonValue:
+    binding = list_files_tool() if listing else read_file_tool()
+    return (
+        await tools.invoke_tool(
+            binding,
+            connect.ToolCallBlock(
+                id="read", name=binding.definition.name, arguments={"path": path}
+            ),
         )
     ).model_dump(mode="json")

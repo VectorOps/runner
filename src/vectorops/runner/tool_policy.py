@@ -162,7 +162,11 @@ class ToolPolicy:
 
     @staticmethod
     def resolve(
-        settings: ApprovalSettings, call: ToolCall, rules: Sequence[ScopedRule]
+        settings: ApprovalSettings,
+        call: ToolCall,
+        rules: Sequence[ScopedRule],
+        *,
+        prioritize_denials: bool = False,
     ) -> Decision:
         candidates = [
             item
@@ -175,6 +179,7 @@ class ToolPolicy:
         winner = min(
             candidates,
             key=lambda item: (
+                -int(prioritize_denials and item.rule.decision == "deny"),
                 -len(item.rule.properties),
                 -int(item.scope == "workflow"),
                 -int(item.rule.decision == "deny"),

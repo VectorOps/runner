@@ -47,6 +47,7 @@ class ActivityExecutionContext:
     persist_safety_assessment: Optional[
         Callable[[tool_safety.Assessment], Awaitable[None]]
     ] = field(default=None, compare=False, repr=False)
+    project_read_only: bool = False
 
     async def record_safety_assessment(
         self, assessment: tool_safety.Assessment

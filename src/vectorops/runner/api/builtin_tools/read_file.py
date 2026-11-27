@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+from contextlib import contextmanager
+from collections.abc import Iterator
 import json
 import mimetypes
-from typing import Literal, Optional
+from typing import BinaryIO, Literal, Optional
 
 import connect
 import pydantic
@@ -55,10 +57,22 @@ def read_file_tool(
         target = environment(context)
         paths.check_limit(arguments.limit, target.config.max_read_bytes)
 
+        @contextmanager
+        def open_file() -> Iterator[BinaryIO]:
+            if context.project_read_only:
+                with paths.open_project_read(
+                    target.root, arguments.path, directory=False
+                ) as fd:
+                    with open(fd, "rb", closefd=False) as stream:
+                        yield stream
+            else:
+                with paths.open_regular(
+                    paths.resolve_path(target.root, arguments.path, allow_external=True)
+                ) as stream:
+                    yield stream
+
         def read() -> models.ReadResult:
-            with paths.open_regular(
-                paths.resolve_path(target.root, arguments.path, allow_external=True)
-            ) as stream:
+            with open_file() as stream:
                 stream.seek(arguments.offset)
                 content = stream.read(arguments.limit + 1)
                 return models.ReadResult(
@@ -67,9 +81,7 @@ def read_file_tool(
                 )
 
         def read_lines() -> models.LineReadResult:
-            with paths.open_regular(
-                paths.resolve_path(target.root, arguments.path, allow_external=True)
-            ) as stream:
+            with open_file() as stream:
                 return file_text.read_lines(
                     stream,
                     models.LineReadRequest(
@@ -150,4 +162,5 @@ def read_file_tool(
         execute,
         approval=approval,
         contextual_auth_context=auth_context,
+        safety_capability="project_read",
     )

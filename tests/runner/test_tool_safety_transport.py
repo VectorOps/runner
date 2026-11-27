@@ -25,6 +25,7 @@ from vectorops.runner.runner.project import RunnerProject
         ("empty_reasoning", None, None),
         ("reasoning_only", "invalid_text", None),
         ("unsafe", "explicit_unsafe", None),
+        ("ask", "confirmation_required", None),
         ("quoted", "invalid_text", None),
         ("explained", "invalid_text", None),
         ("wrong_token", "wrong_token", None),
@@ -97,6 +98,7 @@ async def test_assessment_through_chatgpt_response_conversion(
 
         texts = {
             "unsafe": ["UNSAFE"],
+            "ask": ["ASK"],
             "quoted": [f'"{approval}"'],
             "explained": [f"{approval}\nThis is read-only."],
             "wrong_token": ["SAFE_" + ("0" if approval[5] != "0" else "1") * 64],

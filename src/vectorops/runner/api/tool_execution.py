@@ -1,5 +1,6 @@
 """Workflow-side approval and durable execution of tool capabilities."""
 
+from dataclasses import replace
 import typing
 
 import connect
@@ -181,6 +182,14 @@ async def _execute_tool(
                 raise ToolExecutionError(error)
             if binding is None:
                 raise ToolExecutionError(f"unknown tool: {request.name}")
+            if (
+                not ctx.authorized
+                and input.get("approval") is None
+                and current().safety_enabled()
+            ):
+                raise ToolExecutionError(
+                    "Legacy tool calls require explicit human approval while tool safety is enabled"
+                )
         except (AuthenticationError, runtime_errors.AuthorizationPersistenceError):
             raise
         except Exception as exc:
@@ -225,13 +234,16 @@ async def _run_gated_tool(
     digest = _digest(definition.model_dump(mode="json")) if definition else None
 
     async def invoke(ctx: ActivityExecutionContext) -> pydantic.JsonValue:
-        denial = await _authorize_call(ctx, binding, request, instance, raise_errors)
+        authorization = await current().authorize(ctx, binding, request, instance)
+        denial = _authorization_failure(request, authorization.error, raise_errors)
         if denial is not None:
             return denial.model_dump(mode="json")
         if gate_only:
             return connect.ToolResultMessage(
                 tool_call_id=request.id, tool_name=request.name, content=[]
             ).model_dump(mode="json")
+        if authorization.project_read_only:
+            ctx = replace(ctx, project_read_only=True)
         return (await _execute_binding(binding, ctx, request, raise_errors)).model_dump(
             mode="json"
         )
@@ -259,7 +271,14 @@ async def _authorize_call(
     raise_errors: bool,
 ) -> typing.Optional[connect.ToolResultMessage]:
     authorization = await current().authorize(context, binding, request, instance)
-    error = authorization.error
+    return _authorization_failure(request, authorization.error, raise_errors)
+
+
+def _authorization_failure(
+    request: connect.ToolCallBlock,
+    error: typing.Optional[Exception],
+    raise_errors: bool,
+) -> typing.Optional[connect.ToolResultMessage]:
     if error is not None:
         _log_failure(request, error)
         if raise_errors:

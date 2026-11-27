@@ -7,7 +7,7 @@ import typing
 import connect
 import pydantic
 
-from vectorops.runner import tool_authorization, tool_policy
+from vectorops.runner import tool_authorization, tool_policy, tool_safety
 from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.runner.context import WorkflowExecutionContext
 
@@ -89,6 +89,7 @@ class Tool(typing.Generic[A]):
         contextual_auth_context: typing.Optional[
             Callable[[ActivityExecutionContext, A], Awaitable[AuthContext]]
         ] = None,
+        safety_capability: typing.Optional[tool_safety.ApprovalCapability] = None,
     ) -> None:
         if version < 1:
             raise ValueError("tool version must be positive")
@@ -105,6 +106,11 @@ class Tool(typing.Generic[A]):
         self._approval = approval
         self._auth_context = auth_context
         self._contextual_auth_context = contextual_auth_context
+        self._safety_capability = safety_capability
+
+    @property
+    def safety_capability(self) -> typing.Optional[tool_safety.ApprovalCapability]:
+        return self._safety_capability
 
     @property
     def definition(self) -> connect.ToolSpec:
