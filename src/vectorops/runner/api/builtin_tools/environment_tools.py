@@ -14,6 +14,7 @@ from vectorops.runner.environment.processes.manager import ProcessManager
 from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.api import tool_contracts as tools
 from .environment import environment
+from vectorops.runner import tool_safety
 
 
 class ExecArguments(processes.ExecRequest):
@@ -68,6 +69,14 @@ def exec_tool(
             )
         return process_response(await environment(context).processes.exec(request))
 
+    def review_evidence(arguments: ExecArguments) -> tool_safety.FormattedArguments:
+        return tool_safety.FormattedArguments(
+            arguments=arguments.model_dump(
+                mode="json", exclude={"env", "stdin"}, exclude_defaults=True
+            ),
+            incomplete=bool(arguments.env or arguments.stdin),
+        )
+
     return tools.Tool(
         "exec",
         "Execute a command in the target environment, or the worktree selected by worktree_id. "
@@ -84,6 +93,7 @@ def exec_tool(
         ExecArguments,
         execute,
         approval=approval,
+        review_evidence=review_evidence,
     )
 
 

@@ -381,6 +381,92 @@ async def test_rule_first_result_survives_restart_and_live_denial(
         await history.aclose()
 
 
+@pytest.mark.parametrize("change", ["none", "deny", "revoke"])
+async def test_delegated_approval_rechecks_live_policy_on_restart(
+    workspace: Path, execution_probe: ExecutionProbe, change: str
+) -> None:
+    path = workspace / "history.sqlite3"
+    history = SQLiteHistory(path)
+    runner = WorkflowRunner(workspace, history)
+    project = await runner.project()
+    settings = {
+        "enabled": True,
+        "mode": "rule_first",
+        "send_tool_arguments": True,
+        "delegate_tools": ["inspect"],
+    }
+    await project.configuration.set("tools.safety", settings)
+    saved: list[models.WorkflowStep] = []
+    authorized = asyncio.Event()
+    original = history.update_step
+
+    async def interrupt(step: models.WorkflowStep) -> None:
+        await original(step)
+        if (
+            step.authorized is True
+            and step.safety_assessment is not None
+            and step.outcome.kind == "pending"
+        ):
+            saved.append(step)
+            authorized.set()
+            await asyncio.Event().wait()
+
+    verdict = safety.response(
+        '{"outcome":"allow","risk":"low","reason":"bounded_effect"}'
+    )
+    try:
+        with (
+            patch.object(history, "update_step", interrupt),
+            patch.object(
+                RunnerLLM, "generate", AsyncMock(return_value=verdict)
+            ) as generate,
+        ):
+            task = asyncio.create_task(runner.run("safety:main", workflow_id="root"))
+            try:
+                await asyncio.wait_for(authorized.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            generate.assert_awaited_once()
+        assert (
+            saved[0].safety_assessment is not None
+            and saved[0].safety_assessment.delegated
+        )
+        assert execution_probe.calls == []
+    finally:
+        await history.aclose()
+
+    if change == "deny":
+        await tool_authorization_store.WorkspaceRules(project.database).save(
+            tool_policy.RuleInput(tool_name="inspect", decision="deny")
+        )
+    elif change == "revoke":
+        await project.configuration.set(
+            "tools.safety", {**settings, "delegate_tools": []}
+        )
+    history = SQLiteHistory(path)
+    try:
+        restarted = WorkflowRunner(workspace, history, project=project)
+        with patch.object(
+            RunnerLLM, "generate", side_effect=AssertionError("unexpected reassessment")
+        ) as generate:
+            result = await restarted.run(
+                "safety:main", continue_from_step_id=saved[0].id
+            )
+            assert connect.ToolResultMessage.model_validate(result).is_error is (
+                change != "none"
+            )
+            assert (
+                await restarted.run("safety:main", continue_from_step_id=saved[0].id)
+                == result
+            )
+            generate.assert_not_awaited()
+        assert execution_probe.calls == ([1] if change == "none" else [])
+    finally:
+        await history.aclose()
+
+
 @pytest.mark.parametrize("approved", [True, False])
 async def test_assessment_sqlite_cache_durability_and_monotonicity(
     tmp_path: Path, approved: bool

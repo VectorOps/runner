@@ -6,9 +6,11 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+import connect
 
 from tests.runner import test_tool_authorization as gate, test_tool_safety as safety
 from vectorops.runner import tool_authorization, tool_policy, tool_safety
+from vectorops.runner.api.builtin_tools.environment_tools import exec_tool
 from vectorops.runner.api.builtin_tools.list_files import list_files_tool
 from vectorops.runner.api.builtin_tools.read_file import read_file_tool
 from vectorops.runner.api.builtin_tools.web_fetch import web_fetch_tool
@@ -17,6 +19,18 @@ from vectorops.runner.runner.project import RunnerProject
 
 ALLOW = '{"outcome":"allow","risk":"low","reason":"bounded_effect"}'
 ESCALATE = '{"outcome":"escalate","risk":"elevated","reason":"data_disclosure"}'
+
+
+async def configure_generic(reviewer, **settings):
+    await reviewer._configuration.set(
+        "tools.safety",
+        {
+            "enabled": True,
+            "mode": "rule_first",
+            "send_tool_arguments": True,
+            **settings,
+        },
+    )
 
 
 @pytest.fixture
@@ -257,3 +271,128 @@ async def test_scoped_pending_human_decision_on_resume(assessor, change):
     assert result.decision.action == ("approve" if change == "none" else "deny")
     assert persist.await_count == box.wait.await_count == int(change == "none")
     generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("schema", [False, True])
+async def test_generic_payload_with_opt_in(assessor, schema):
+    reviewer, generate = assessor
+    await configure_generic(reviewer, include_tool_schema=schema)
+    generate.return_value = safety.response(ALLOW)
+    proposed = safety.call({"path": "README.md", "limit": 20})
+    definition = safety.definition()
+    review = tool_safety.ReviewContext("human", "/local-fixture", mode="rule_first")
+
+    result = await reviewer.assess(proposed, definition, review=review)
+
+    payload = json.loads(generate.await_args.args[0].content[0].text)
+    assert payload == {
+        "tool": proposed.name,
+        "description": definition.description,
+        "arguments": proposed.arguments,
+        "runtime": {"capability": "human", "path_scope": None},
+        "incomplete": False,
+        **({"input_schema": {"type": "object"}} if schema else {}),
+    }
+    assert "local-fixture" not in generate.await_args.args[0].content[0].text
+    assert result is not None and result.approved and not result.delegated
+
+
+@pytest.mark.parametrize("reason", ["sensitive", "oversized"])
+async def test_generic_payload_withheld_when_sensitive_or_oversized(assessor, reason):
+    reviewer, generate = assessor
+    await configure_generic(reviewer)
+    arguments = (
+        {"secret": "sample"} if reason == "sensitive" else {"label": "a" * 17000}
+    )
+    review = tool_safety.ReviewContext("human", None, mode="rule_first")
+
+    result = await reviewer.assess(
+        safety.call(arguments), safety.definition(), review=review
+    )
+
+    assert result is not None and not result.approved
+    assert result.failure == (
+        "sensitive_input" if reason == "sensitive" else "input_too_large"
+    )
+    assert result.feedback().status == "not_assessed"
+    generate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["delegate", "unlisted", "mandatory", "deny", "workflow_gate", "escalate"],
+)
+async def test_generic_verdict_authorizes_only_when_delegated(assessor, variant):
+    reviewer, generate = assessor
+    await configure_generic(
+        reviewer, delegate_tools=["other" if variant == "unlisted" else "test"]
+    )
+    generate.return_value = safety.response(
+        ESCALATE if variant == "escalate" else ALLOW
+    )
+    binding = gate.Binding()
+    if variant == "mandatory":
+        binding.approval = tool_authorization.ToolApproval(require_human=True)
+    store = gate.data(tool_policy.ApprovalSettings)
+    if variant == "deny":
+        store.rules.return_value = [scoped_rule("deny")]
+    service = tool_authorization.ToolAuthorizationService(store, safety=reviewer)
+    box = AsyncMock(spec=mailbox.Mailbox)
+    box.existing.return_value = None
+    box.wait.return_value = {"decision": "deny"}
+    persist = AsyncMock()
+    record = AsyncMock()
+    context = replace(gate.context(persist, box=box), persist_safety_assessment=record)
+
+    result = await service.authorize(
+        context, binding, gate.request(), allow_delegation=variant != "workflow_gate"
+    )
+
+    delegated = variant == "delegate"
+    assert result.decision.action == ("approve" if delegated else "deny")
+    assert not result.project_read_only
+    if variant not in ("mandatory", "deny"):
+        generate.assert_awaited_once()
+        assert record.await_args.args[0].delegated is delegated
+    else:
+        generate.assert_not_awaited()
+    assert box.wait.await_count == int(variant not in ("delegate", "deny"))
+    assert persist.await_count == int(delegated)
+    assert (result.rule_id is not None) is (variant == "deny")
+
+
+@pytest.mark.parametrize("has_omissions", [False, True])
+async def test_exec_formatter_preserves_command_but_not_env_or_stdin(
+    assessor, has_omissions
+):
+    reviewer, generate = assessor
+    await configure_generic(reviewer, delegate_tools=["exec"])
+    generate.return_value = safety.response(ALLOW)
+    binding = exec_tool()
+    arguments = {"command": {"argv": ["printf", "hello"]}, "cwd": "docs"}
+    if has_omissions:
+        arguments.update(
+            {"env": {"COLOR": "fixture-private"}, "stdin": "Zml4dHVyZS1wcml2YXRl"}
+        )
+    call = connect.ToolCallBlock(id="example", name="exec", arguments=arguments)
+    box = AsyncMock(spec=mailbox.Mailbox)
+    box.existing.return_value = None
+    box.wait.return_value = {"decision": "deny"}
+    record = AsyncMock()
+    context = replace(
+        gate.context(AsyncMock(), box=box), persist_safety_assessment=record
+    )
+    service = tool_authorization.ToolAuthorizationService(
+        gate.data(tool_policy.ApprovalSettings), safety=reviewer
+    )
+
+    result = await service.authorize(context, binding, call)
+
+    payload = json.loads(generate.await_args.args[0].content[0].text)
+    assert payload["arguments"] == {
+        "command": {"argv": ["printf", "hello"]},
+        "cwd": "docs",
+    }
+    assert payload["incomplete"] is has_omissions
+    assert result.decision.action == ("deny" if has_omissions else "approve")
+    assert record.await_args.args[0].delegated is not has_omissions

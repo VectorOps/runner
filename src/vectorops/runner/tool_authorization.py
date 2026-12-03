@@ -193,12 +193,33 @@ class ToolAuthorizationService:
             "enforce" if self._safety is not None and self._safety.enabled() else None
         )
 
+    def _delegation_enabled(self, name: str) -> bool:
+        return isinstance(
+            self._safety, tool_safety.DelegatingAssessor
+        ) and self._safety.delegates(name)
+
+    def _review_permits_execution(
+        self,
+        name: str,
+        assessment: tool_safety.Assessment,
+        review: tool_safety.ReviewContext,
+    ) -> bool:
+        if assessment.delegated:
+            return review.can_delegate() and self._delegation_enabled(name)
+        return review.can_auto_approve() and (
+            review.mode != "rule_first"
+            or not isinstance(self._safety, tool_safety.DelegatingAssessor)
+            or self._safety.permits_project_read(name)
+        )
+
     @staticmethod
     def _review_context(
         binding: ToolMetadata,
         call: tool_policy.ToolCall,
         context: ActivityExecutionContext,
         mode: tool_safety.ReviewMode = "enforce",
+        *,
+        allow_delegation: bool = True,
     ) -> tool_safety.ReviewContext:
         capability: tool_safety.ReviewCapability = "human"
         root = context.environment.root if context.environment is not None else None
@@ -223,7 +244,12 @@ class ToolAuthorizationService:
         if mode == "rule_first" and isinstance(binding, ReviewEvidenceProvider):
             evidence = binding.review_evidence(call.model_copy(deep=True).arguments)
         return tool_safety.ReviewContext(
-            capability, str(root) if root is not None else None, scope, mode, evidence
+            capability,
+            str(root) if root is not None else None,
+            scope,
+            mode,
+            evidence,
+            allow_delegation,
         )
 
     async def _live_call(
@@ -300,9 +326,13 @@ class ToolAuthorizationService:
             if (
                 assessment is not None
                 and assessment.approved
-                and review.can_auto_approve()
+                and self._review_permits_execution(call.name, assessment, review)
             ):
-                return tool_policy.Decision(action="approve"), True, None
+                return (
+                    tool_policy.Decision(action="approve"),
+                    review.capability == "project_read",
+                    None,
+                )
             feedback = (
                 assessment.feedback()
                 if assessment
@@ -376,6 +406,8 @@ class ToolAuthorizationService:
         binding: typing.Optional[ToolMetadata],
         request: connect.ToolCallBlock,
         instance: typing.Optional[str] = None,
+        *,
+        allow_delegation: bool = True,
     ) -> AuthorizationResult:
         """Persist a successful gate before execution; return only tool-visible errors.
 
@@ -401,7 +433,9 @@ class ToolAuthorizationService:
         model_authorized = (
             recorded is not None
             and recorded.approved
-            and recorded.capability in ("bounded", "project_read")
+            and (
+                recorded.delegated or recorded.capability in ("bounded", "project_read")
+            )
             and existing is None
         )
         recheck = (
@@ -454,14 +488,23 @@ class ToolAuthorizationService:
                 ):
                     assert recorded is not None
                     review = self._review_context(
-                        binding, call, context, mode or "enforce"
+                        binding,
+                        call,
+                        context,
+                        mode or "enforce",
+                        allow_delegation=allow_delegation,
                     )
-                    if (
-                        not recorded.matches(call, definition, review)
-                        or not review.can_auto_approve()
-                    ):
+                    if not recorded.matches(call, definition, review):
                         raise ToolExecutionError(
                             "Tool call changed since its safety assessment"
+                        )
+                    if (
+                        binding.approval and binding.approval.require_human
+                    ) or not self._review_permits_execution(
+                        call.name, recorded, review
+                    ):
+                        raise ToolExecutionError(
+                            "Model approval no longer permitted for this tool call"
                         )
                     project_read_only = review.capability == "project_read"
         except Exception as exc:
@@ -505,7 +548,9 @@ class ToolAuthorizationService:
                 mode == "enforce" or (mode == "rule_first" and decision.action == "ask")
             ):
                 assert mode is not None
-                review = self._review_context(binding, call, context, mode)
+                review = self._review_context(
+                    binding, call, context, mode, allow_delegation=allow_delegation
+                )
                 decision, project_read_only, feedback = await self._review_call(
                     context, call, definition, review
                 )
@@ -524,6 +569,24 @@ class ToolAuthorizationService:
                         )
                     else:
                         decision = await self._live_denial(current_call) or decision
+                        if mode == "rule_first" and decision.action == "approve":
+                            if (
+                                binding.approval
+                                and binding.approval.require_human
+                                or not (
+                                    self._delegation_enabled(call.name)
+                                    if not project_read_only
+                                    else not isinstance(
+                                        self._safety, tool_safety.DelegatingAssessor
+                                    )
+                                    or self._safety.permits_project_read(call.name)
+                                )
+                            ):
+                                decision = tool_policy.Decision(action="ask")
+                                project_read_only = False
+                                feedback = tool_safety.ReviewFeedback(
+                                    status="human_required"
+                                )
             elif decision.action == "ask" and recorded is not None:
                 if not recorded.matches(call, definition):
                     decision = tool_policy.Decision(

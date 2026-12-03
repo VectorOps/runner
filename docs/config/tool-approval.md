@@ -38,9 +38,33 @@ review. `approve_all` and grants without `review_scope` do not skip review or
 approve a call in this mode. Tools marked `require_human=True` always require a
 human unless denied; Runner does not spend a model request on them.
 
-If the reviewer returns a usable low-risk allow, Runner can automatically execute
-only an eligible restricted project read or listing. For anything else, Runner
-requires human confirmation. The request's optional `safety_review` field
+By default, a usable low-risk allow can automatically execute an eligible
+restricted project read or listing. To review tools without an effect summary
+and delegate approval for specific activity tools, configure the following.
+Replace `inspect` with the exact registered name of a tool you trust the reviewer
+to approve:
+
+```toml
+[components.tools.safety]
+enabled = true
+mode = "rule_first"
+send_tool_arguments = true
+include_tool_schema = true
+delegate_tools = ["read_file", "list_files", "inspect"]
+```
+
+`send_tool_arguments` opts in to disclosing the tool name, description, and
+arguments to the configured provider. `include_tool_schema` is optional and adds
+the input schema to that request. Leave `delegate_tools` unset to retain the
+restricted-read defaults, or set an exact list to choose which tools can use a
+model allow. An empty list means review without model approval. Listing an
+activity tool delegates a one-call decision under its existing permissions; it
+does not sandbox the tool. In particular, local commands run with the runner
+account's permissions. Workflow tools can receive generic review, but generic
+delegation does not replace their human checkpoint.
+
+When automatic approval does not apply, Runner requires human confirmation.
+The request's optional `safety_review` field
 distinguishes `escalated` (with a risk and reason code), `not_assessed`,
 `unavailable` (such as a timeout or invalid response), and `human_required`.
 Reviewer output never changes a rule or overrides a policy denial.
@@ -54,18 +78,27 @@ arguments, tool definition and version, target root, and authorization context.
 It does not pin mutable file content, DNS, or redirect destinations. Do not use
 this mechanism as an execution sandbox.
 
-In `rule_first` mode, the reviewer receives typed effect facts, not the call
-description, raw arguments, exact paths or URLs, HTTP headers or bodies, tool
-results, or conversation history. The built-in file reads and `web_fetch` supply
-summaries. A tool without an evidence summary opens a human request without a
-model call. Network calls never get automatic model approval. The reviewer
-gets no tools and no verified user intent; it cannot establish authorization
-from the proposed call. `prompt`, if customized, adds local policy to a fixed
-risk rubric and strict JSON verdict protocol in this mode.
+File reads and `web_fetch` still use their typed effect summaries even when
+argument disclosure is enabled. `web_fetch` stays human-gated because its
+summary omits request details. A tool can supply a `review_evidence` formatter
+returning `tool_safety.FormattedArguments` to customize the generic arguments.
+`incomplete` defaults to `true`; an incomplete summary can inform the human
+but cannot authorize execution. The `exec` formatter preserves the proposed
+command and omits environment overrides and stdin; nonempty omitted inputs
+make the review incomplete. Without argument disclosure, calls without a typed
+effect summary go to a human without a model call.
+
+Runner withholds recognizable sensitive or oversized generic payloads rather
+than truncating them. This is not a complete secret detector. Enable argument
+disclosure only for a provider trusted with the data that tools can receive.
+The reviewer gets no tools, prior tool results, or conversation history. A
+custom `prompt` adds local policy to the fixed risk rubric and strict JSON
+verdict protocol.
 
 Runner reuses recorded review decisions on recovery. When rerunning an
 interrupted model-authorized call or resolving a scoped human request, Runner
-checks the call binding and live deny rules again. Completed tool calls replay
+checks the call binding and live deny rules again. Revoking generic delegation
+also stops an interrupted model-approved call. Completed tool calls replay
 without another review or execution.
 
 ## Enforce LLM tool safety

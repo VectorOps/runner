@@ -270,7 +270,9 @@ async def _authorize_call(
     instance: typing.Optional[str],
     raise_errors: bool,
 ) -> typing.Optional[connect.ToolResultMessage]:
-    authorization = await current().authorize(context, binding, request, instance)
+    authorization = await current().authorize(
+        context, binding, request, instance, allow_delegation=False
+    )
     return _authorization_failure(request, authorization.error, raise_errors)
 
 
