@@ -79,6 +79,13 @@ class SafetyCapabilityProvider(typing.Protocol):
     def safety_capability(self) -> typing.Optional[tool_safety.ApprovalCapability]: ...
 
 
+@typing.runtime_checkable
+class ReviewEvidenceProvider(typing.Protocol):
+    def review_evidence(
+        self, arguments: dict[str, pydantic.JsonValue]
+    ) -> typing.Optional[tool_safety.ReviewEvidence]: ...
+
+
 def digest(value: pydantic.JsonValue) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(encoded.encode()).hexdigest()
@@ -177,13 +184,21 @@ class ToolAuthorizationService:
             await context.record_authorization()
 
     def safety_enabled(self) -> bool:
-        return self._safety is not None and self._safety.enabled()
+        return self._review_mode() is not None
+
+    def _review_mode(self) -> typing.Optional[tool_safety.ReviewMode]:
+        if isinstance(self._safety, tool_safety.ModeAssessor):
+            return self._safety.mode()
+        return (
+            "enforce" if self._safety is not None and self._safety.enabled() else None
+        )
 
     @staticmethod
     def _review_context(
         binding: ToolMetadata,
         call: tool_policy.ToolCall,
         context: ActivityExecutionContext,
+        mode: tool_safety.ReviewMode = "enforce",
     ) -> tool_safety.ReviewContext:
         capability: tool_safety.ReviewCapability = "human"
         root = context.environment.root if context.environment is not None else None
@@ -204,35 +219,105 @@ class ToolAuthorizationService:
                     and paths.project_readable(value)
                 ):
                     capability = "project_read"
+        evidence = None
+        if mode == "rule_first" and isinstance(binding, ReviewEvidenceProvider):
+            evidence = binding.review_evidence(call.model_copy(deep=True).arguments)
         return tool_safety.ReviewContext(
-            capability, str(root) if root is not None else None, scope
+            capability, str(root) if root is not None else None, scope, mode, evidence
         )
+
+    async def _live_call(
+        self,
+        context: ActivityExecutionContext,
+        binding: ToolMetadata,
+        request: connect.ToolCallBlock,
+        definition: connect.ToolSpec,
+        *,
+        scoped: bool,
+    ) -> tool_policy.ToolCall:
+        auth = await self.resolve_auth_context(binding, request, context)
+        properties = dict(auth.properties)
+        properties.pop(tool_policy.REVIEW_SCOPE, None)
+        definition_digest = digest(definition.model_dump(mode="json"))
+        if scoped:
+            properties[tool_policy.REVIEW_SCOPE] = digest(
+                [
+                    "tool.review_scope.v1",
+                    request.name,
+                    binding.version,
+                    definition_digest,
+                    (
+                        str(context.environment.root)
+                        if context.environment is not None
+                        else None
+                    ),
+                    request.arguments,
+                    properties,
+                ]
+            )
+        return tool_policy.ToolCall(
+            name=request.name,
+            version=binding.version,
+            arguments=request.arguments,
+            definition_digest=definition_digest,
+            execution_id=context.execution_id,
+            workflow_id=context.workflow_id,
+            step_id=context.step_id,
+            auth_context=AuthContext(properties=properties),
+        )
+
+    async def _live_denial(
+        self, call: tool_policy.ToolCall
+    ) -> typing.Optional[tool_policy.Decision]:
+        return await self.policy.check(call) or await self._rule_denial(call)
+
+    async def _rule_denial(
+        self, call: tool_policy.ToolCall
+    ) -> typing.Optional[tool_policy.Decision]:
+        rules = await self._data.rules(call.workflow_id, call.name)
+        decision = self.policy.resolve(
+            tool_policy.ApprovalSettings(), call, rules, prioritize_denials=True
+        )
+        return decision if decision.action == "deny" else None
 
     async def _review_call(
         self,
         context: ActivityExecutionContext,
-        binding: ToolMetadata,
         call: tool_policy.ToolCall,
         definition: connect.ToolSpec,
-    ) -> tuple[tool_policy.Decision, bool]:
+        review: tool_safety.ReviewContext,
+    ) -> tuple[tool_policy.Decision, bool, typing.Optional[tool_safety.ReviewFeedback]]:
         """Persist review before authorizing a call or opening a human request."""
-        review = self._review_context(binding, call, context)
         assessment = context.safety_assessment
         if assessment is None and self._safety is not None:
             assessment = await self._safety.assess(call, definition, review=review)
             if assessment is not None:
                 await context.record_safety_assessment(assessment)
 
-        if assessment is None:
-            reason = "Tool safety review unavailable"
-        elif not assessment.matches(call, definition, review):
+        if assessment is not None and not assessment.matches(call, definition, review):
             reason = "Tool call changed since its safety assessment"
+        elif review.mode == "rule_first":
+            if (
+                assessment is not None
+                and assessment.approved
+                and review.can_auto_approve()
+            ):
+                return tool_policy.Decision(action="approve"), True, None
+            feedback = (
+                assessment.feedback()
+                if assessment
+                else tool_safety.ReviewFeedback(status="unavailable")
+            )
+            return tool_policy.Decision(action="ask"), False, feedback
+        elif assessment is None:
+            reason = "Tool safety review unavailable"
         elif assessment.approved:
-            if review.capability == "human":
-                return tool_policy.Decision(action="ask"), False
+            if not review.can_auto_approve():
+                return tool_policy.Decision(action="ask"), False, None
             return (
                 tool_policy.Decision(action="approve"),
                 review.capability == "project_read",
+                None,
             )
         elif assessment.diagnostic == "explicit_unsafe":
             reason = "Tool call blocked by safety review. Choose a materially safer action or stop."
@@ -240,10 +325,10 @@ class ToolAuthorizationService:
             "sensitive_input",
             "input_too_large",
         ):
-            return tool_policy.Decision(action="ask"), False
+            return tool_policy.Decision(action="ask"), False, None
         else:
             reason = "Tool safety review did not return a usable verdict"
-        return tool_policy.Decision(action="deny", reason=reason), False
+        return tool_policy.Decision(action="deny", reason=reason), False, None
 
     @staticmethod
     async def _wait(
@@ -294,80 +379,119 @@ class ToolAuthorizationService:
     ) -> AuthorizationResult:
         """Persist a successful gate before execution; return only tool-visible errors.
 
-        Authorized steps and existing confirmations retain their prior decisions.
+        Reuse recorded decisions while rechecking live restrictions on scoped calls.
         Mailbox and authorization persistence failures propagate to the runner.
         """
         recorded = context.safety_assessment
-        recheck = (
-            context.authorized
-            and recorded is not None
-            and recorded.approved
-            and recorded.capability in ("bounded", "project_read")
-        )
-        if context.authorized and not recheck:
-            return AuthorizationResult(
-                tool_policy.Decision(
-                    action="approve", rule_id=context.authorization_rule_id
-                ),
-            )
-        definition = binding.definition if binding is not None else None
-        definition_digest = (
-            digest(definition.model_dump(mode="json")) if definition else ""
-        )
-        decision = tool_policy.Decision(action="ask")
-        project_read_only = False
-        auth_context = AuthContext()
         existing = (
             await context.mailbox.existing(context.step_id)
             if context.mailbox is not None
             else None
         )
+        pending = (
+            tool_policy.ToolApprovalRequest.model_validate(existing.payload)
+            if existing is not None and existing.request_type == "tool.approval.v1"
+            else None
+        )
+        pending_scope = (
+            pending.auth_context.properties.get(tool_policy.REVIEW_SCOPE)
+            if pending is not None and pending.safety_review is not None
+            else None
+        )
+        model_authorized = (
+            recorded is not None
+            and recorded.approved
+            and recorded.capability in ("bounded", "project_read")
+            and existing is None
+        )
+        recheck = (
+            model_authorized
+            or pending_scope is not None
+            or context.authorization_rule_id is not None
+        )
+        if context.authorized and not recheck:
+            return AuthorizationResult(tool_policy.Decision(action="approve"))
+
+        definition = binding.definition if binding is not None else None
+        decision = tool_policy.Decision(action="ask")
+        project_read_only = False
+        feedback: typing.Optional[tool_safety.ReviewFeedback] = None
+        call: typing.Optional[tool_policy.ToolCall] = None
+        mode: typing.Optional[tool_safety.ReviewMode] = None
         try:
             self.validate(binding, request, definition)
-            if existing is None:
-                assert binding is not None
-                auth_context = await self.resolve_auth_context(
-                    binding, request, context
+            assert binding is not None and definition is not None
+            if existing is None or pending_scope is not None:
+                if pending_scope is not None:
+                    mode = "rule_first"
+                elif recorded is not None:
+                    mode = recorded.mode or (
+                        "enforce" if recorded.capability is not None else None
+                    )
+                else:
+                    mode = self._review_mode()
+                call = await self._live_call(
+                    context,
+                    binding,
+                    request,
+                    definition,
+                    scoped=mode == "rule_first"
+                    or context.authorization_rule_id is not None,
                 )
-                call = tool_policy.ToolCall(
-                    name=request.name,
-                    version=binding.version,
-                    arguments=request.arguments,
-                    definition_digest=definition_digest,
-                    execution_id=context.execution_id,
-                    workflow_id=context.workflow_id,
-                    step_id=context.step_id,
-                    auth_context=auth_context,
-                )
+                if (
+                    pending_scope is not None
+                    and call.auth_context.properties.get(tool_policy.REVIEW_SCOPE)
+                    != pending_scope
+                ):
+                    raise ToolExecutionError(
+                        "Tool call changed since its human approval request"
+                    )
                 decision = await self.policy.check(call) or decision
-                if recheck and decision.action != "deny":
-                    assert recorded is not None and definition is not None
-                    review = self._review_context(binding, call, context)
-                    if not recorded.matches(call, definition, review):
+                if (
+                    decision.action != "deny"
+                    and context.authorized
+                    and model_authorized
+                ):
+                    assert recorded is not None
+                    review = self._review_context(
+                        binding, call, context, mode or "enforce"
+                    )
+                    if (
+                        not recorded.matches(call, definition, review)
+                        or not review.can_auto_approve()
+                    ):
                         raise ToolExecutionError(
                             "Tool call changed since its safety assessment"
                         )
-                    return AuthorizationResult(
-                        tool_policy.Decision(action="approve"),
-                        project_read_only=review.capability == "project_read",
-                    )
-                settings = self._data.settings()
+                    project_read_only = review.capability == "project_read"
         except Exception as exc:
             return AuthorizationResult(
                 tool_policy.Decision(action="deny", reason=str(exc)), exc
             )
 
-        if existing is None and decision.action != "deny":
-            assert definition is not None and binding is not None
-            rules = await self._data.rules(context.workflow_id, request.name)
-            assessment = context.safety_assessment
-            enforce = (
-                self.safety_enabled()
-                if assessment is None
-                else assessment.capability is not None
+        if (
+            decision.action != "deny"
+            and call is not None
+            and (context.authorized or existing is not None)
+        ):
+            decision = await self._rule_denial(call) or decision
+        if context.authorized and decision.action != "deny":
+            return AuthorizationResult(
+                tool_policy.Decision(
+                    action="approve", rule_id=context.authorization_rule_id
+                ),
+                project_read_only=project_read_only,
             )
+
+        if existing is None and decision.action != "deny" and not context.authorized:
+            assert definition is not None and binding is not None and call is not None
+            rules = await self._data.rules(context.workflow_id, request.name)
             decision = self.policy.resolve(
-                settings, call, rules, prioritize_denials=enforce
+                self._data.settings(),
+                call,
+                rules,
+                prioritize_denials=mode is not None,
+                require_review_scope=mode == "rule_first",
             )
             if (
                 decision.action != "deny"
@@ -375,17 +499,38 @@ class ToolAuthorizationService:
                 and binding.approval.require_human
             ):
                 decision = tool_policy.Decision(action="ask")
-            elif decision.action != "deny" and enforce:
-                decision, project_read_only = await self._review_call(
-                    context, binding, call, definition
+                if mode == "rule_first":
+                    feedback = tool_safety.ReviewFeedback(status="human_required")
+            elif decision.action != "deny" and (
+                mode == "enforce" or (mode == "rule_first" and decision.action == "ask")
+            ):
+                assert mode is not None
+                review = self._review_context(binding, call, context, mode)
+                decision, project_read_only, feedback = await self._review_call(
+                    context, call, definition, review
                 )
-            elif decision.action == "ask" and assessment is not None:
-                if not assessment.matches(call, definition):
+                if decision.action != "deny":
+                    current_call = await self._live_call(
+                        context,
+                        binding,
+                        request,
+                        binding.definition,
+                        scoped=mode == "rule_first",
+                    )
+                    if current_call != call:
+                        decision = tool_policy.Decision(
+                            action="deny",
+                            reason="Tool call changed during its safety assessment",
+                        )
+                    else:
+                        decision = await self._live_denial(current_call) or decision
+            elif decision.action == "ask" and recorded is not None:
+                if not recorded.matches(call, definition):
                     decision = tool_policy.Decision(
                         action="deny",
                         reason="Tool call changed since its safety assessment",
                     )
-                elif assessment.approved:
+                elif recorded.approved:
                     decision = tool_policy.Decision(action="approve")
 
         if decision.action == "ask":
@@ -403,7 +548,10 @@ class ToolAuthorizationService:
                     call=request,
                     tool=definition,
                     tool_version=binding.version,
-                    auth_context=auth_context,
+                    auth_context=(
+                        call.auth_context if call is not None else AuthContext()
+                    ),
+                    safety_review=feedback,
                 ).model_dump(mode="json")
             )
             answer = await self._wait(
@@ -422,6 +570,22 @@ class ToolAuthorizationService:
                 action=response.decision,
                 reason=response.reason,
                 rule_id=await self._data.approval_rule_id(context.step_id),
+            )
+            if decision.action == "approve" and mode == "rule_first":
+                current_call = await self._live_call(
+                    context, binding, request, binding.definition, scoped=True
+                )
+                if current_call != call:
+                    decision = tool_policy.Decision(
+                        action="deny",
+                        reason="Tool call changed since its human approval request",
+                    )
+                else:
+                    decision = await self._live_denial(current_call) or decision
+        if context.authorized and decision.action == "deny":
+            return AuthorizationResult(
+                decision,
+                ToolExecutionError(decision.reason or "Tool call denied by policy"),
             )
         if decision.rule_id is not None:
             await context.record_authorization_decision(

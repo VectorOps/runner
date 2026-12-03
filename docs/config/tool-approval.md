@@ -21,6 +21,53 @@ Argument validation and mandatory registered checks still apply. Without a grant
 the default approval channel is `tool.approval`. A connected host or CLI client must
 answer the request; a foreground workflow does not provide an approval interface.
 
+## Auto-review calls without a scoped decision
+
+To let a separate reviewer assess calls that do not have a matching explicit
+decision, configure a [model and credentials](authentication.md), then set:
+
+```toml
+[components.tools.safety]
+enabled = true
+mode = "rule_first"
+```
+
+Runner validates the call and applies mandatory checks and matching deny rules
+first. A matching allow rule with the exact `review_scope` property skips model
+review. `approve_all` and grants without `review_scope` do not skip review or
+approve a call in this mode. Tools marked `require_human=True` always require a
+human unless denied; Runner does not spend a model request on them.
+
+If the reviewer returns a usable low-risk allow, Runner can automatically execute
+only an eligible restricted project read or listing. For anything else, Runner
+requires human confirmation. The request's optional `safety_review` field
+distinguishes `escalated` (with a risk and reason code), `not_assessed`,
+`unavailable` (such as a timeout or invalid response), and `human_required`.
+Reviewer output never changes a rule or overrides a policy denial.
+
+To reuse a human decision for the same action, inspect the request's
+`auth_context.properties.review_scope`. When answering with `scope` set to
+`workflow` or `workspace`, include that exact value in `properties`. A one-call
+answer creates no rule. The same scoped property can be used with the rules API,
+which is a trusted controller interface. Runner derives the fingerprint from the
+arguments, tool definition and version, target root, and authorization context.
+It does not pin mutable file content, DNS, or redirect destinations. Do not use
+this mechanism as an execution sandbox.
+
+In `rule_first` mode, the reviewer receives typed effect facts, not the call
+description, raw arguments, exact paths or URLs, HTTP headers or bodies, tool
+results, or conversation history. The built-in file reads and `web_fetch` supply
+summaries. A tool without an evidence summary opens a human request without a
+model call. Network calls never get automatic model approval. The reviewer
+gets no tools and no verified user intent; it cannot establish authorization
+from the proposed call. `prompt`, if customized, adds local policy to a fixed
+risk rubric and strict JSON verdict protocol in this mode.
+
+Runner reuses recorded review decisions on recovery. When rerunning an
+interrupted model-authorized call or resolving a scoped human request, Runner
+checks the call binding and live deny rules again. Completed tool calls replay
+without another review or execution.
+
 ## Enforce LLM tool safety
 
 Optionally enable model review to block risky calls and approve only calls whose
@@ -38,6 +85,7 @@ timeout_seconds = 5
 ```
 
 The model name is illustrative; choose one available through your provider.
+This section describes `mode = "enforce"`, the default when `mode` is omitted.
 When enabled, mandatory checks and matching deny rules take precedence. Neither
 `approve_all` nor a saved grant can bypass review or human confirmation. A binding
 with `ToolApproval(require_human=True)` always goes directly to the host unless
@@ -66,6 +114,7 @@ its narrowly scoped effects.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | `false` | Enforce LLM safety review for fresh tool calls |
+| `mode` | `"enforce"` | `"enforce"` reviews even calls with matching grants; `"rule_first"` respects exact scoped decisions and escalates non-approvals |
 | `profile` | `"weak"` | Existing LLM profile used by the runner helper |
 | `timeout_seconds` | `5` | Positive finite total assessment deadline, including authentication |
 | `max_output_tokens` | `256` | Positive output-token limit for the assessment, overriding the LLM profile limit |
@@ -149,7 +198,7 @@ uv run vops-runner client --port 8765 input send EXECUTION_ID REQUEST_ID --value
 | `{"approved":false,"reason":"Not needed"}` | Reject this call |
 | `{"approved":true,"scope":"workflow"}` | Approve this call and future calls to the same tool in this workflow instance |
 
-Workflow grants cover every argument for the exact tool name. They do not apply
+Workflow grants without selected properties cover every argument for the exact tool name. They do not apply
 to children, siblings, or other root executions. They survive resume and branch
 continuations, have no revocation API, and do not answer already-pending requests.
 Mandatory checks still run. See the [protocol reference](../reference/control-protocol.md#workflow-scoped-tool-approval)

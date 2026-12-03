@@ -13,7 +13,7 @@ from tests.control.test_client_commands import pending, settled
 from tests.runner.test_authorization_model import tool_step
 from tests.runner import test_tool_safety as safety
 from tests.runner.test_usage import seed
-from vectorops.runner import models
+from vectorops.runner import models, tool_authorization_store, tool_policy
 from vectorops.runner.control import client, protocol
 from vectorops.runner.runner import history_query, mailbox
 from vectorops.runner.runner.cached_history import CachedHistory
@@ -293,6 +293,92 @@ async def test_model_approved_file_tools_enforce_scope_at_open(
     assert "outside fixture" not in message.model_dump_json()
     assert "outside-example.md" not in message.model_dump_json()
     generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_rule_first_result_survives_restart_and_live_denial(
+    workspace: Path, tmp_path: Path, revoke: bool
+) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "README.md").write_text("inside fixture")
+    (workspace / "config.toml").write_text(
+        f"[environment]\nkind = 'local'\nbase_project_path = {json.dumps(str(target))}\n"
+    )
+    path = workspace / "history.sqlite3"
+    saved: list[models.WorkflowStep] = []
+    authorized = asyncio.Event()
+    history = SQLiteHistory(path)
+    runner = WorkflowRunner(workspace, history)
+    project = await runner.project()
+    await project.configuration.set(
+        "tools.safety", {"enabled": True, "mode": "rule_first"}
+    )
+    original = history.update_step
+
+    async def interrupt(step: models.WorkflowStep) -> None:
+        await original(step)
+        if (
+            step.authorized is True
+            and step.safety_assessment is not None
+            and step.outcome.kind == "pending"
+        ):
+            saved.append(step)
+            authorized.set()
+            await asyncio.Event().wait()
+
+    initial = AsyncMock(
+        return_value=safety.response(
+            '{"outcome":"allow","risk":"low","reason":"bounded_effect"}'
+        )
+    )
+    try:
+        with (
+            patch.object(history, "update_step", interrupt),
+            patch.object(RunnerLLM, "generate", initial),
+        ):
+            task = asyncio.create_task(
+                runner.run(
+                    "safety:read", workflow_id="root", input={"path": "README.md"}
+                )
+            )
+            try:
+                await asyncio.wait_for(authorized.wait(), 5)
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+    finally:
+        await history.aclose()
+
+    initial.assert_awaited_once()
+    assert (
+        saved[0].safety_assessment is not None
+        and saved[0].safety_assessment.mode == "rule_first"
+    )
+    await project.configuration.set("tools.safety.enabled", False)
+    history = SQLiteHistory(path)
+    try:
+        if revoke:
+            await tool_authorization_store.WorkspaceRules(project.database).save(
+                tool_policy.RuleInput(tool_name="read_file", decision="deny")
+            )
+        restarted = WorkflowRunner(workspace, history, project=project)
+        with patch.object(
+            RunnerLLM, "generate", side_effect=AssertionError("unexpected reassessment")
+        ) as generate:
+            result = await restarted.run(
+                "safety:read", continue_from_step_id=saved[0].id
+            )
+            assert connect.ToolResultMessage.model_validate(result).is_error is revoke
+            assert ("inside fixture" in json.dumps(result)) is not revoke
+            assert (
+                await restarted.run("safety:read", continue_from_step_id=saved[0].id)
+                == result
+            )
+            generate.assert_not_awaited()
+    finally:
+        await history.aclose()
 
 
 @pytest.mark.parametrize("approved", [True, False])

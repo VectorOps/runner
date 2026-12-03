@@ -6,6 +6,7 @@ import binascii
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import hashlib
+import ipaddress
 import json
 import typing
 from typing import Annotated, Literal, Optional
@@ -18,6 +19,7 @@ import pydantic
 from vectorops.runner.api.tool_registry import register_tool
 from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.api import tool_contracts as tools
+from vectorops.runner import tool_safety
 
 from .web_content import convert_html
 
@@ -111,6 +113,32 @@ def _origin(url: str) -> tuple[str, Optional[str], int]:
             if parsed.port is not None
             else (443 if parsed.scheme == "https" else 80)
         ),
+    )
+
+
+def _review_evidence(arguments: WebFetchArguments) -> tool_safety.NetworkEvidence:
+    url = urlsplit(arguments.url)
+    destination: Literal[
+        "local_or_private_address", "public_address", "unverified_host"
+    ]
+    try:
+        address = ipaddress.ip_address(url.hostname or "")
+    except ValueError:
+        destination = "unverified_host"
+    else:
+        destination = (
+            "public_address"
+            if address.is_global and not address.is_multicast
+            else "local_or_private_address"
+        )
+    return tool_safety.NetworkEvidence(
+        method=arguments.method,
+        scheme="https" if url.scheme == "https" else "http",
+        destination=destination,
+        has_headers=bool(arguments.headers),
+        has_body=arguments.body is not None,
+        has_query=bool(url.query),
+        follow_redirects=arguments.follow_redirects,
     )
 
 
@@ -345,4 +373,5 @@ def web_fetch_tool(
         execute,
         version=2,
         approval=approval,
+        review_evidence=_review_evidence,
     )

@@ -90,6 +90,9 @@ class Tool(typing.Generic[A]):
             Callable[[ActivityExecutionContext, A], Awaitable[AuthContext]]
         ] = None,
         safety_capability: typing.Optional[tool_safety.ApprovalCapability] = None,
+        review_evidence: typing.Optional[
+            Callable[[A], tool_safety.ReviewEvidence]
+        ] = None,
     ) -> None:
         if version < 1:
             raise ValueError("tool version must be positive")
@@ -107,10 +110,18 @@ class Tool(typing.Generic[A]):
         self._auth_context = auth_context
         self._contextual_auth_context = contextual_auth_context
         self._safety_capability = safety_capability
+        self._review_evidence = review_evidence
 
     @property
     def safety_capability(self) -> typing.Optional[tool_safety.ApprovalCapability]:
         return self._safety_capability
+
+    def review_evidence(
+        self, arguments: dict[str, pydantic.JsonValue]
+    ) -> typing.Optional[tool_safety.ReviewEvidence]:
+        if self._review_evidence is None:
+            return None
+        return self._review_evidence(self._validated(arguments))
 
     @property
     def definition(self) -> connect.ToolSpec:

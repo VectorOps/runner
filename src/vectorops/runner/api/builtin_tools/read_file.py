@@ -17,6 +17,7 @@ from vectorops.runner.environment import text as file_text
 from vectorops.runner.environment.errors import EnvironmentError
 from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.api import tool_contracts as tools
+from vectorops.runner import tool_safety
 from .environment import environment
 
 
@@ -163,4 +164,7 @@ def read_file_tool(
         approval=approval,
         contextual_auth_context=auth_context,
         safety_capability="project_read",
+        review_evidence=lambda args: tool_safety.FileEvidence.describe(
+            "file_read", args.path, args.limit
+        ),
     )

@@ -8,7 +8,10 @@ from uuid import UUID
 import connect
 import pydantic
 
+from vectorops.runner import tool_safety
 from vectorops.runner.runner import mailbox
+
+REVIEW_SCOPE: typing.Final = "review_scope"
 
 
 class AuthContext(pydantic.BaseModel):
@@ -59,6 +62,9 @@ class ToolApprovalRequest(pydantic.BaseModel):
     tool: connect.ToolSpec
     tool_version: int = pydantic.Field(ge=1, strict=True)
     auth_context: AuthContext = pydantic.Field(default_factory=AuthContext)
+    safety_review: typing.Optional[tool_safety.ReviewFeedback] = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @pydantic.model_validator(mode="after")
     def validate_identity(self) -> typing.Self:
@@ -167,15 +173,27 @@ class ToolPolicy:
         rules: Sequence[ScopedRule],
         *,
         prioritize_denials: bool = False,
+        require_review_scope: bool = False,
     ) -> Decision:
         candidates = [
             item
             for item in rules
             if item.rule.tool_name == call.name
             and matches(item.rule.properties, call.auth_context.properties)
+            and (
+                not require_review_scope
+                or item.rule.decision == "deny"
+                or REVIEW_SCOPE in item.rule.properties
+            )
         ]
         if not candidates:
-            return Decision(action="approve" if settings.approve_all else "ask")
+            return Decision(
+                action=(
+                    "approve"
+                    if settings.approve_all and not require_review_scope
+                    else "ask"
+                )
+            )
         winner = min(
             candidates,
             key=lambda item: (
