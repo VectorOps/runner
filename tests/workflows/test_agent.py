@@ -270,6 +270,10 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             assert "Do not inspect the repository" in str(
                 coordinator.requests[0].system_prompt
             )
+            coordinator_prompt = str(coordinator.requests[0].system_prompt)
+            assert "prefer to keep it alive" in coordinator_prompt
+            assert "subagents you start on your own" in coordinator_prompt
+            assert "Idle subagents make no model calls" in coordinator_prompt
             assert "Keep the example change small." in str(
                 coder.requests[0].system_prompt
             )
