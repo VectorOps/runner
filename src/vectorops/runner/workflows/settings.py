@@ -86,6 +86,17 @@ class AgentSettings(PromptSettings):
         return references
 
 
+class LegacyAgentSettings(AgentSettings):
+    """Read the opt-in field only for saved older workflows."""
+
+    persistent_agents: list[str] = pydantic.Field(default_factory=list)
+
+    @pydantic.field_validator("persistent_agents", mode="after")
+    @classmethod
+    def validate_persistent_agents(cls, values: list[str]) -> list[str]:
+        return cls.validate_agents(values)
+
+
 class HelperSettings(PromptSettings):
     model_config = pydantic.ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 

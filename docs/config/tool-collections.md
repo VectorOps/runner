@@ -67,6 +67,21 @@ explicit collection options take precedence. Setting `agents=[]` removes delegat
 from the default collection, not an explicitly configured replacement. Parent and
 helper collections are independent.
 
+To enable persistent workers in new coding-agent executions, include their tools
+in the selected collection. For example, a delegation-only collection is:
+
+```toml
+[components.tools.collections.agent]
+tools = ["start_agent", "send_agent", "list_agents", "stop_agent"]
+```
+
+No separate workflow setting is required. `start_agent` and `send_agent`
+acknowledge a durable task without waiting for its result. Results and failures
+can wake an idle parent without closing a pending chat request.
+`list_agents` shows owned workers; `stop_agent` closes a worker and cancels any
+unfinished work. `builtin:worker` accepts `{"task": "..."}` and retains its helper
+conversation across tasks. Existing `run_agent` delegation remains one-shot.
+
 ## Registered factories
 
 | Factory | Options |
@@ -76,6 +91,8 @@ helper collections are independent.
 | `worktree_create`, `worktree_list`, `worktree_delete` | None; see [worktrees](../usage/worktrees.md) |
 | `apply_patch` | `format`: `v4a` (default) or `patch` (SEARCH/REPLACE) |
 | `run_agent`, `subworkflow` | Required nonempty, unique `references` list |
+| `start_agent` | Optional nonempty, unique `references` list of persistent workflows; defaults to `["builtin:worker"]` |
+| `send_agent`, `list_agents`, `stop_agent` | None |
 | `mcp` | Optional `selections`; omission selects enabled servers, `[]` selects none. Optional `component`, default `mcp` |
 
 Do not put secrets in options: configuration is recorded in history. Importing

@@ -834,6 +834,20 @@ class SQLiteHistory:
                     )
                 else:
                     self._cancel_inputs(connection, notifications, changes)
+                    for ticket in plan.chat_tickets:
+                        sql.execute(
+                            connection,
+                            sql.Query.update(INPUTS)
+                            .set(
+                                INPUTS.payload,
+                                sql.json_set(INPUTS.payload, "$.status", "cancelled"),
+                            )
+                            .where(INPUTS.request_id == ticket)
+                            .where(
+                                sql.json_extract(INPUTS.payload, "$.status")
+                                == "answered"
+                            ),
+                        )
                     step = plan.input_step
                     if step is not None:
                         cursor = sql.execute(
@@ -1258,7 +1272,7 @@ class SQLiteHistory:
                 if execution.status not in ("running", "paused"):
                     raise mailbox.MailboxConflict("execution is not running")
                 if (
-                    step.operation.kind not in (mailbox.KIND, "llm.tool")
+                    step.operation.kind not in (mailbox.KIND, "llm.tool", "agent.input")
                     or step.outcome.kind != "pending"
                 ):
                     raise mailbox.MailboxConflict("step is not an input wait")

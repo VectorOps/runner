@@ -97,6 +97,9 @@ class WorkflowSpawnOperation(_JsonModel):
     child_workflow_id: str = pydantic.Field(min_length=1)
     description: typing.Optional[str] = None
     worktree_id: typing.Optional[UUID] = None
+    persistent_agent: bool = pydantic.Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class _ChildSelection(_JsonModel):

@@ -1,6 +1,6 @@
 """Workflow-local conversations reconstructed by deterministic activity replay."""
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from itertools import count
 import asyncio
@@ -54,6 +54,9 @@ class LLM:
         retry: Optional[models.RetryPolicy] = None,
         raise_tool_errors: bool = False,
         inbox: Optional[inbox_api.Inbox] = None,
+        agent_events: Optional[
+            Callable[[], Awaitable[list[connect.UserMessage]]]
+        ] = None,
         **overrides: typing.Unpack[models.SettingsParameters],
     ) -> None:
         context = c.workflow_context()
@@ -84,6 +87,7 @@ class LLM:
         self._usage = connect.Usage()
         self._busy = False
         self._inbox = inbox
+        self._agent_events = agent_events
 
     def _check_context(self) -> None:
         if c.workflow_context() is not self._context:
@@ -358,11 +362,11 @@ class LLM:
             return await self._round(tools)
 
     async def _steer(self) -> bool:
-        if self._inbox is None:
-            return False
-        messages = await self._inbox.drain()
+        messages = () if self._inbox is None else await self._inbox.drain()
         self._messages.extend(message.to_message() for message in messages)
-        return bool(messages)
+        events = [] if self._agent_events is None else await self._agent_events()
+        self._messages.extend(events)
+        return bool(messages or events)
 
     async def run(
         self,

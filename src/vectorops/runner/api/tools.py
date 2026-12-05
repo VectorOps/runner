@@ -3,6 +3,7 @@
 from . import tool_contracts as _tools
 from .tool_execution import invoke_tool as invoke_tool
 from .builtin_tools import environment_tools as _environment
+from .builtin_tools import agents as _agents
 from .builtin_tools.patch import apply_patch_tool as apply_patch_tool
 from .builtin_tools.subworkflows import (
     subagent_tool as subagent_tool,

@@ -24,6 +24,23 @@ Task = Annotated[str, pydantic.Field(min_length=1, max_length=65536, pattern=r"\
 )
 async def helper(ctx: WorkflowExecutionContext, task: Task) -> pydantic.JsonValue:
     """Run one delegated task without interactive input or recursive delegation."""
+    conversation, bindings, options = await _setup(ctx)
+    return await _turn(conversation, bindings, options, task)
+
+
+@composition.workflow(name="Persistent helper", kind="builtin.worker")
+async def worker(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
+    """Retain a helper conversation across tasks from its owning workflow."""
+    conversation, bindings, options = await _setup(ctx)
+    while True:
+        task = await ctx.mailbox.receive("tasks")
+        text = pydantic.TypeAdapter(Task).validate_python(task.input.get("task"))
+        await ctx.agent.reply(task, await _turn(conversation, bindings, options, text))
+
+
+async def _setup(
+    ctx: WorkflowExecutionContext,
+) -> tuple[llm.LLM, list[tools.ToolBinding], settings.HelperSettings]:
     defaults = settings.Settings.model_validate(
         await get_config(ctx, "workflows.defaults", {}, model=settings.Settings)
     )
@@ -39,6 +56,15 @@ async def helper(ctx: WorkflowExecutionContext, task: Task) -> pydantic.JsonValu
         options.llm_overrides(defaults),
         system_prompt=options.compose_prompt(prompts.HELPER, prompt_context),
     )
+    return conversation, bindings, options
+
+
+async def _turn(
+    conversation: llm.LLM,
+    bindings: list[tools.ToolBinding],
+    options: settings.HelperSettings,
+    task: str,
+) -> str:
     conversation.add_user_message(task)
     response = await conversation.run(tools=bindings, max_rounds=options.max_rounds)
     return "\n".join(block.text for block in response.content if block.type == "text")

@@ -55,6 +55,7 @@ class Operation(Model):
 class Plan(Model):
     heads: dict[str, str]
     retained_step_ids: set[str]
+    chat_tickets: set[str] = pydantic.Field(default_factory=set)
     input_step: typing.Optional[models.WorkflowStep] = None
     input_request: typing.Optional[mailbox.StoredInputRequest] = None
 
@@ -75,6 +76,8 @@ def plan(
     the recorded winner's exact completion and unselected candidates' terminal
     checkpoint heads. Unfinished candidates require restarting at their spawn.
     """
+    from vectorops.runner.runner.agent_turns import selected_results
+
     request = operation.request
     if request.execution_id != execution.id:
         raise BranchConflict("execution identity mismatch")
@@ -85,6 +88,7 @@ def plan(
         raise BranchConflict("restart the invocation, not its delivery marker")
     retained: set[str] = set()
     heads: dict[str, str] = {}
+    chat_tickets: set[str] = set()
 
     def path(workflow_id: str, head: typing.Optional[str]) -> list[models.WorkflowStep]:
         steps: list[models.WorkflowStep] = []
@@ -116,6 +120,11 @@ def plan(
             heads[workflow_id] = head
         spawns: dict[str, str] = {}
         joined: dict[str, str] = {}
+        agents: dict[str, str] = {}
+        agent_heads: dict[str, str] = {}
+        agent_inputs: dict[str, models.WorkflowStep] = {}
+        chat_ticket: typing.Optional[str] = None
+        turns: set[str] = set()
         outstanding: set[str] = set()
         for step in steps:
             retained.add(step.id)
@@ -123,19 +132,63 @@ def plan(
                 raise BranchConflict("branch prefix contains unfinished work")
             if step.deferred_delivery:
                 outstanding.add(step.id)
-            outstanding.difference_update(step.deliveries)
+            deliveries = step.deliveries
             if step.operation.kind == "workflow.resume":
                 delivery = typing.cast(models.WorkflowResumeOperation, step.operation)
-                outstanding.discard(delivery.step_id)
+                deliveries = [*deliveries, delivery.step_id]
+            outstanding.difference_update(deliveries)
+            if step.operation.kind in ("agent.input", "agent.drain"):
+                agent_inputs[step.id] = step
+            for delivery_id in deliveries:
+                agent_input = agent_inputs.pop(delivery_id, None)
+                if agent_input is None:
+                    continue
+                if (
+                    isinstance(agent_input.operation, models.StepOperation)
+                    and agent_input.operation.kind == "agent.input"
+                    and agent_input.operation.input.get("human") is not None
+                    and isinstance(agent_input.outcome, models.StepCompleted)
+                    and isinstance(agent_input.outcome.result, dict)
+                ):
+                    ticket = agent_input.outcome.result.get("ticket")
+                    chat_ticket = ticket if isinstance(ticket, str) else None
+                for ref in selected_results(agent_input):
+                    if ref.agent_id not in agents:
+                        raise BranchConflict(
+                            "result references an agent outside the prefix"
+                        )
+                    agent_heads[ref.agent_id] = ref.completion_step_id
+                    if ref.turn_id is not None:
+                        turns.discard(ref.turn_id)
             if step.operation.kind == "workflow.spawn":
                 spawn = typing.cast(models.WorkflowSpawnOperation, step.operation)
                 spawns[step.id] = spawn.child_workflow_id
+                if spawn.persistent_agent:
+                    agents[spawn.child_workflow_id] = step.id
+            if step.operation.kind == "agent.send" and step.outcome.kind == "completed":
+                turns.add(step.id)
             if step.outcome.kind == "joined":
                 for child in step.outcome.child_completions:
                     joined[child.spawn_step_id] = child.completion_step_id
         if outstanding and not resume:
             raise BranchConflict("branch prefix contains undelivered work")
-        unjoined = set(spawns) - set(joined)
+        if turns and not resume:
+            raise BranchConflict("branch prefix contains an undelivered agent turn")
+        if chat_ticket is not None:
+            chat_tickets.add(chat_ticket)
+        for child_id, spawn_id in agents.items():
+            if spawn_id not in joined:
+                child_head = (
+                    execution.checkpoint.heads.get(child_id)
+                    if resume
+                    else agent_heads.get(child_id)
+                )
+                terminal = (
+                    child_head is not None
+                    and get_step(child_head).operation.kind == "workflow.complete"
+                )
+                retain(child_id, child_head, resume=resume or terminal)
+        unjoined = set(spawns) - set(joined) - set(agents.values())
         if resume:
             for spawn_id in unjoined:
                 child_id = spawns[spawn_id]
@@ -233,13 +286,21 @@ def plan(
         target,
         resume=target.resume_step_id is not None and request.action.kind == "restart",
     )
-    result = Plan(heads=heads, retained_step_ids=retained)
+    result = Plan(heads=heads, retained_step_ids=retained, chat_tickets=chat_tickets)
     if request.action.kind == "insert_input":
-        if target.operation.kind != mailbox.KIND:
+        if target.operation.kind not in (mailbox.KIND, "agent.input"):
             raise BranchConflict(
                 "input insertion requires a recorded root mailbox.input boundary"
             )
-        spec = get_input(target.id).specification()
+        if (
+            isinstance(target.operation, models.StepOperation)
+            and target.operation.kind == "agent.input"
+        ):
+            if (human := target.operation.input.get("human")) is None:
+                raise BranchConflict("input insertion requires a human input boundary")
+            spec = mailbox.InputSpec.model_validate(human)
+        else:
+            spec = get_input(target.id).specification()
         spec.validate_response(request.action.response)
         identifier = operation.input_step_id
         assert identifier is not None
@@ -249,7 +310,13 @@ def plan(
             workflow_id=target.workflow_id,
             previous_step_id=target.previous_step_id,
             operation=target.operation,
-            outcome=models.StepCompleted(result=request.action.response),
+            outcome=models.StepCompleted(
+                result=(
+                    {"kind": "user", "message": request.action.response}
+                    if target.operation.kind == "agent.input"
+                    else request.action.response
+                )
+            ),
             created_at=now,
             completed_at=now,
             deferred_delivery=True,

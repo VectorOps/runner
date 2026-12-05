@@ -8,7 +8,7 @@ import pydantic
 
 from vectorops.runner.api.composition import WorkflowDefinition
 from vectorops.runner.workflows.agent import agent
-from vectorops.runner.workflows.helper import helper
+from vectorops.runner.workflows.helper import helper, worker
 
 WORKFLOWS: Final[Mapping[str, WorkflowDefinition[..., pydantic.JsonValue]]] = (
     MappingProxyType({"agent": agent, "helper": helper})
@@ -16,6 +16,8 @@ WORKFLOWS: Final[Mapping[str, WorkflowDefinition[..., pydantic.JsonValue]]] = (
 
 
 def resolve(name: str) -> WorkflowDefinition[..., pydantic.JsonValue]:
+    if name == "worker":
+        return worker
     try:
         return WORKFLOWS[name]
     except KeyError:

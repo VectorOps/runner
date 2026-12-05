@@ -20,9 +20,8 @@ from vectorops.runner import diagnostics, models, tool_safety
 from vectorops.runner.authentication.service import AuthenticationService
 from vectorops.runner.environment.local import LocalEnvironment
 from vectorops.runner.mcp.runtime import MCPRuntime
-from vectorops.runner.runner import context
-from vectorops.runner.runner import handlers
-from vectorops.runner.runner import child_lifecycle
+from vectorops.runner.runner import agent_turns, context, handlers
+import vectorops.runner.runner.child_lifecycle as child_lifecycle
 from vectorops.runner.runner.mailbox import Mailbox
 from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.environment.target import LocalExecutionTarget
@@ -109,9 +108,13 @@ class ExecutionSession:
         scheduler: typing.Optional[Scheduler] = None,
         targets: typing.Optional[ExecutionTargets] = None,
         target: typing.Optional[LocalExecutionTarget] = None,
+        turns: typing.Optional[agent_turns.AgentTurns] = None,
     ) -> None:
         self.history = history
         self.workflow = workflow
+        self.turns = turns if turns is not None else agent_turns.AgentTurns()
+        self._parked_agents: set[str] = set()
+        self._chat_waits: dict[str, str] = {}
         self.execute_child = execute_child
         self.child_heads = child_heads
         self.replay_head = continue_from_step_id
@@ -153,6 +156,9 @@ class ExecutionSession:
         self.scheduler = scheduler if scheduler is not None else Scheduler()
         self.handlers = handlers.HandlerRegistry()
         self.handlers.register(context.ActivityRequest, handlers.ActivityHandler(self))
+        self.handlers.register(
+            context.AgentRequest, agent_turns.AgentHandler(self, self.turns)
+        )
         self.handlers.register(
             context.StreamingActivityRequest, handlers.StreamingActivityHandler(self)
         )
@@ -291,6 +297,12 @@ class ExecutionSession:
             return None
         requests: set[str] = set()
         for identifier, invocation in self.invocations.items():
+            if identifier in self._parked_agents:
+                continue
+            if (ticket := self._chat_waits.get(identifier)) in self.pause.requests:
+                assert ticket is not None
+                requests.add(ticket)
+                continue
             if identifier in self.pause.requests:
                 requests.add(identifier)
                 continue
@@ -330,6 +342,28 @@ class ExecutionSession:
         ):
             return None
         return requests
+
+    async def park_agent(self, step_id: str, changed: asyncio.Event) -> None:
+        self._parked_agents.add(step_id)
+        try:
+            if self.pause is not None:
+                await self.pause.refresh()
+            await changed.wait()
+        finally:
+            self._parked_agents.discard(step_id)
+
+    async def wait_for_chat(
+        self, step_id: str, ticket: str, changed: asyncio.Event
+    ) -> None:
+        self._chat_waits[step_id] = ticket
+        try:
+            if self.pause is not None:
+                await self.pause.wait(ticket)
+            await changed.wait()
+        finally:
+            self._chat_waits.pop(step_id, None)
+            if self.pause is not None:
+                await self.pause.release(ticket)
 
     async def _path(self) -> AsyncGenerator[models.WorkflowStep, None]:
         if self.replay_head is not None:
@@ -574,6 +608,11 @@ class ExecutionSession:
 
     def _start_live(self) -> None:
         """Release unfinished work and enqueue completed calls once replay is exhausted."""
+        if (
+            not self.replaying
+            and (agent := self.turns.agents.get(self.workflow.id)) is not None
+        ):
+            agent.ready.set()
         if self.replaying or self.live.is_set():
             return
         self.live.set()
@@ -596,6 +635,8 @@ class ExecutionSession:
                 await self._emit(updated)
                 if self.reporter is not None:
                     self.reporter.record(self.workflow.id, self.head)
+        if step.operation.kind in ("agent.drain", "agent.input"):
+            self.turns.deliver(await self.history.get_step(step.id))
         invocation.deliver(response)
         if step.operation.kind == "workflow.cancel":
             operation = typing.cast(models.WorkflowCancelOperation, step.operation)
@@ -719,6 +760,7 @@ class ExecutionSession:
         self.ordered_replay = self.ordered_replay or step.deferred_delivery
         self.deliveries.extend(step.deliveries)
         self.head = step.id
+        self.turns.observe(step)
         return step
 
     async def _peek(self) -> typing.Optional[models.WorkflowStep]:
@@ -769,11 +811,17 @@ class ExecutionSession:
                 else None
             ),
             deferred_delivery=operation.kind
-            not in ("workflow.spawn", "workflow.complete", "workflow.resume"),
+            not in (
+                "workflow.spawn",
+                "workflow.complete",
+                "workflow.resume",
+                "agent.reply",
+            ),
         )
         await self.history.append_step(step)
         self.head = step.id
         self.durable_head = step.id
+        self.turns.observe(step)
         await self._emit(step, created=True)
         if self.reporter is not None:
             self.reporter.record(self.workflow.id, step.id)
@@ -796,6 +844,14 @@ class ExecutionSession:
             update={"tool_policy_version": self.workflow.tool_policy_version}
         )
 
+    def start_agent(self, workflow: models.Workflow, spawn_id: str) -> None:
+        spawn = self.turns.agents.get(workflow.id)
+        if spawn is None:
+            self.turns.agents[workflow.id] = agent_turns.Agent(
+                self.workflow.id, spawn_id, workflow, workflow.description, self.live
+            )
+        self.start_child(workflow)
+
     def start_child(
         self, workflow: models.Workflow
     ) -> asyncio.Task[models.WorkflowStep]:
@@ -806,18 +862,39 @@ class ExecutionSession:
 
             async def execute() -> models.WorkflowStep:
                 token = child_lifecycle.current.set(child.signal)
+                agent = self.turns.agents.get(workflow.id)
                 try:
+                    if agent is not None:
+                        await agent.opened.wait()
                     head = self.child_heads.get(workflow.id)
                     if head is not None:
                         terminal = await self.history.get_step(head)
                         if terminal.operation.kind == "workflow.complete":
+                            if agent is not None:
+                                async with aclosing(
+                                    self.history.replay_path(workflow.id, head)
+                                ) as path:
+                                    async for step in path:
+                                        if step.operation.kind == "agent.reply":
+                                            self.turns.observe(step)
+                                agent.terminal = terminal
                             return terminal
-                    return await self.execute_child(
+                    completion = await self.execute_child(
                         workflow,
                         continue_from_step_id=self.child_heads.get(workflow.id),
                         child_heads=self.child_heads,
                     )
+                    if agent is not None:
+                        agent.terminal = completion
+                    return completion
+                except Exception as exc:
+                    if agent is not None:
+                        agent.error = exc
+                    raise
                 finally:
+                    if agent is not None:
+                        agent.ready.set()
+                        self.turns.notify()
                     child_lifecycle.current.reset(token)
 
             child.task = asyncio.create_task(execute())
@@ -854,6 +931,8 @@ class ExecutionSession:
         if running is not None:
             signal = child_state.signal
             signal.request(reason)
+            if (agent := self.turns.agents.get(workflow.id)) is not None:
+                agent.opened.set()
             completion = await asyncio.shield(running)
             await signal.close()
             return completion
@@ -934,6 +1013,7 @@ class ExecutionSession:
             else:
                 snapshot = replacement(await self.history.get_step(step.id))
                 await self.history.update_step(snapshot)
+            self.turns.observe(snapshot)
             await self._emit(snapshot)
         if self.reporter is not None and self.durable_head is not None:
             self.reporter.record(self.workflow.id, self.durable_head)

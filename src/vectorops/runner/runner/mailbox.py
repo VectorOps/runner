@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -184,10 +185,11 @@ class Mailbox:
         self.pause = pause
         self.suspending = False
         self._waiters: dict[str, asyncio.Event] = {}
+        self._listeners: dict[str, Callable[[InputRequest], None]] = {}
 
     @property
     def waiting(self) -> bool:
-        return bool(self._waiters)
+        return bool(self._waiters or self._listeners)
 
     async def existing(self, request_id: str) -> typing.Optional[InputSpec]:
         try:
@@ -208,6 +210,24 @@ class Mailbox:
             except Exception:
                 logging.getLogger(__name__).exception("Mailbox event sink failed")
 
+    async def open(self, request_id: str, spec: InputSpec) -> InputRequest:
+        request = await self.store.register_input(request_id, spec)
+        if request.status == "pending":
+            self.emit("mailbox.requested", request)
+        return request
+
+    @contextmanager
+    def listen(
+        self, request_id: str, listener: Callable[[InputRequest], None]
+    ) -> Iterator[None]:
+        if request_id in self._listeners:
+            raise MailboxConflict("input request already has a local listener")
+        self._listeners[request_id] = listener
+        try:
+            yield
+        finally:
+            self._listeners.pop(request_id, None)
+
     async def wait(self, request_id: str, spec: InputSpec) -> pydantic.JsonValue:
         """Reattach to the same durable request, including an undelivered answer."""
         wakeup = asyncio.Event()
@@ -215,9 +235,7 @@ class Mailbox:
             raise MailboxConflict("input request already has a local waiter")
         self._waiters[request_id] = wakeup
         try:
-            request = await self.store.register_input(request_id, spec)
-            if request.status == "pending":
-                self.emit("mailbox.requested", request)
+            await self.open(request_id, spec)
             while True:
                 wakeup.clear()
                 request = await self.store.get_input(request_id)
@@ -243,5 +261,7 @@ class Mailbox:
         finally:
             if (wakeup := self._waiters.get(answer.request_id)) is not None:
                 wakeup.set()
+        if (listener := self._listeners.get(answer.request_id)) is not None:
+            listener(request)
         self.emit("mailbox.answered", request)
         return request

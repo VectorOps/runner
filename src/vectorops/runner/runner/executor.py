@@ -29,6 +29,7 @@ from vectorops.runner.runner.mailbox import Mailbox
 from vectorops.runner.runner.resources import CleanupRegistry, ExecutionResources
 from vectorops.runner.runner.resolver import WorkflowCallable, WorkflowEntryPoint
 from vectorops.runner.runner.scheduler import Scheduler
+from vectorops.runner.runner.agent_turns import AgentTurns
 
 
 class WorkflowExecutor:
@@ -62,6 +63,7 @@ class WorkflowExecutor:
         self.mcp = mcp
         self.scheduler = scheduler if scheduler is not None else Scheduler()
         self._configured: dict[str, WorkflowEntryPoint] = {}
+        self.turns = AgentTurns()
 
     async def configure(self, configuration: models.Workflow) -> models.Workflow:
         """Resolve decorator metadata before the immutable configuration is saved."""
@@ -175,6 +177,7 @@ class WorkflowExecutor:
             resources=resources,
             mcp=self.mcp,
             scheduler=self.scheduler,
+            turns=self.turns,
         )
         inboxes = self.mailbox.inboxes if self.mailbox is not None else None
         context = WorkflowExecutionContext(

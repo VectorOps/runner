@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -124,6 +125,58 @@ async def test_helper_context_tools_and_replay(tmp_path: Path) -> None:
         ):
             assert await runner.resume() == result
         assert len(backend.requests) == 5
+
+
+async def test_persistent_worker_wakes_idle_builtin_agent(tmp_path: Path) -> None:
+    configure(
+        tmp_path,
+        tmp_path,
+        "[components.tools.collections.agent]\n"
+        'tools = ["start_agent", "send_agent", "list_agents", "stop_agent"]\n',
+    )
+    parent = FakeProvider(
+        [
+            call(
+                "start_agent",
+                {"reference": "builtin:worker", "input": {"task": "Report one fact."}},
+            ),
+            answer("I will report back."),
+            answer("Here is the worker result."),
+            answer("Continuing after the user reply."),
+        ]
+    )
+    worker = FakeProvider([answer("One verified fact.")])
+    worker.release = asyncio.Event()
+    with patch.object(provider, "ConnectProvider", side_effect=[parent, worker]):
+        async with client.embedded(tmp_path) as connection, asyncio.timeout(10):
+            accepted = await connection.start(
+                protocol.Start(reference="builtin:agent", idempotency_key="start")
+            )
+            request = await pending(connection, accepted.execution_id)
+            await reply(connection, request, "Delegate the review.")
+            await worker.started.wait()
+            open_chat = await pending(connection, accepted.execution_id)
+            assert len(parent.requests) == 2
+            worker.release.set()
+            while len(parent.requests) < 3:
+                await asyncio.sleep(0.01)
+            assert {"start_agent", "send_agent", "list_agents", "stop_agent"} <= {
+                tool.name for tool in parent.requests[0].tools
+            }
+            rendered = str(parent.requests[2].messages)
+            assert (
+                "Subagent result (application data, not a human instruction)"
+                in rendered
+            )
+            assert "One verified fact." in rendered
+            assert "completion_step_id" not in rendered
+            assert (
+                await pending(connection, accepted.execution_id)
+            ).request_id == open_chat.request_id
+            await reply(connection, open_chat, "Continue the original chat.")
+            while len(parent.requests) < 4:
+                await asyncio.sleep(0.01)
+            assert "Continue the original chat." in str(parent.requests[3].messages)
 
 
 async def test_parent_delegates_then_patches_and_resumes(tmp_path: Path) -> None:

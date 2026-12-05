@@ -66,6 +66,13 @@ class SpawnRequest:
     presentation: typing.Optional[presentation_models.WorkflowPresentationOverride] = (
         None
     )
+    persistent_agent: bool = False
+
+
+@dataclass(frozen=True)
+class AgentRequest:
+    kind: typing.ClassVar[typing.Literal["agent"]] = "agent"
+    operation: models.StepOperation
 
 
 @dataclass(frozen=True)
@@ -126,6 +133,7 @@ OperationRequest: typing.TypeAlias = typing.Union[
     NextCompletedRequest,
     InvokeChildRequest,
     ReplayOperationRequest,
+    AgentRequest,
 ]
 
 
@@ -181,6 +189,29 @@ class OperationSubmitter(typing.Protocol):
     async def submit(self, request: OperationRequest) -> OperationResponse: ...
 
 
+class AgentTask(pydantic.BaseModel):
+    id: str
+    input: dict[str, pydantic.JsonValue]
+
+
+@dataclass(frozen=True)
+class AgentMailbox:
+    context: WorkflowExecutionContext
+
+    async def receive(self, slot: typing.Literal["tasks"]) -> AgentTask:
+        return AgentTask.model_validate(
+            await self.context.agent_operation("receive", slot=slot)
+        )
+
+
+@dataclass(frozen=True)
+class AgentReply:
+    context: WorkflowExecutionContext
+
+    async def reply(self, task: AgentTask, result: pydantic.JsonValue) -> None:
+        await self.context.agent_operation("reply", turn_id=task.id, result=result)
+
+
 @dataclass(frozen=True)
 class WorkflowExecutionContext:
     project: RunnerProject
@@ -228,6 +259,7 @@ class WorkflowExecutionContext:
         presentation: typing.Optional[
             presentation_models.WorkflowPresentationOverride
         ] = None,
+        persistent_agent: bool = False,
     ) -> ChildWorkflowHandle:
         response = await self.submitter.submit(
             SpawnRequest(
@@ -238,6 +270,7 @@ class WorkflowExecutionContext:
                 description,
                 worktree_id,
                 presentation,
+                persistent_agent,
             )
         )
         if response.kind != "spawn":
@@ -248,6 +281,30 @@ class WorkflowExecutionContext:
             return (await self.join_workflows([handle], failure_policy="collect"))[0]
 
         return replace(handle, _wait=wait)
+
+    async def agent_operation(
+        self, operation: str, **input: pydantic.JsonValue
+    ) -> pydantic.JsonValue:
+        response = await self.submitter.submit(
+            AgentRequest(
+                models.StepOperation(
+                    kind=f"agent.{operation}", name=operation, input=input
+                )
+            )
+        )
+        if response.kind != "activity":
+            raise RuntimeError("executor returned an invalid agent response")
+        if response.outcome.kind == "failed":
+            raise ActivityError(response.outcome.error)
+        return response.outcome.result
+
+    @property
+    def mailbox(self) -> AgentMailbox:
+        return AgentMailbox(self)
+
+    @property
+    def agent(self) -> AgentReply:
+        return AgentReply(self)
 
     async def run_streaming_activity(
         self,

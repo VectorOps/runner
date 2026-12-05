@@ -5,7 +5,11 @@ from vectorops.runner.api.tools import list_files_tool as list_files_tool
 
 
 def default_collections(
-    agents: list[str], *, include_mcp: bool = True, include_web_fetch: bool = True
+    agents: list[str],
+    *,
+    include_mcp: bool = True,
+    include_web_fetch: bool = True,
+    persistent_agents: tuple[str, ...] = (),
 ) -> dict[str, tools.ToolCollection]:
     helper = ["read_file", "list_files", "exec", "poll_process"]
     agent = [
@@ -18,6 +22,8 @@ def default_collections(
     ]
     if agents:
         agent.append("run_agent")
+    if persistent_agents:
+        agent.extend(("start_agent", "send_agent", "list_agents", "stop_agent"))
     if include_mcp:
         agent.append("mcp")
     if include_web_fetch:
@@ -26,7 +32,14 @@ def default_collections(
         "helper": tools.ToolCollection(tools=helper),
         "agent": tools.ToolCollection(
             tools=agent,
-            config={"run_agent": {"references": list(agents)}} if agents else {},
+            config={
+                **({"run_agent": {"references": list(agents)}} if agents else {}),
+                **(
+                    {"start_agent": {"references": list(persistent_agents)}}
+                    if persistent_agents
+                    else {}
+                ),
+            },
         ),
     }
 
