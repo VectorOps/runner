@@ -17,12 +17,12 @@ from vectorops.runner.workflows.tools import persistent_delegation_tools
 
 @composition.workflow(
     name="Coding coordinator",
-    description="Coordinate persistent coding workers without executing repository work.",
+    description="Delegate tasks to persistent subagents and report their findings.",
     kind="builtin.coordinator",
     presentation=WorkflowPresentation(options=[PresentationOption.HIDE_SUBWORKFLOWS]),
 )
 async def coordinator(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
-    bindings = await persistent_delegation_tools("builtin:coding_worker")
+    bindings = await persistent_delegation_tools("builtin:subagent")
 
     async def agent_events() -> list[connect.UserMessage]:
         return await drain_agent_messages(ctx)

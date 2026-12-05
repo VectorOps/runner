@@ -189,7 +189,7 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             call(
                 "start_agent",
                 {
-                    "reference": "builtin:coding_worker",
+                    "reference": "builtin:subagent",
                     "input": {"task": "Add evidence.txt."},
                 },
             ),
@@ -200,13 +200,12 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
     coder = FakeProvider(
         [
             call(
-                "start_agent",
+                "run_agent",
                 {
-                    "reference": "builtin:worker",
+                    "reference": "builtin:helper",
                     "input": {"task": "Check the expected text."},
                 },
             ),
-            answer("Waiting for the helper."),
             call(
                 "apply_patch",
                 {
@@ -229,7 +228,7 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             request = await pending(connection, accepted.execution_id)
             await reply(connection, request, "Add a verified example.")
             await helper.started.wait()
-            while coder.closed < 2 or coordinator.closed < 2:
+            while coder.closed < 1 or coordinator.closed < 2:
                 await asyncio.sleep(0.01)
             assert not (tmp_path / "evidence.txt").exists()
             assert len(coordinator.requests) == 2
@@ -238,7 +237,8 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             while coordinator.closed < 3:
                 await asyncio.sleep(0.01)
             assert (tmp_path / "evidence.txt").read_text() == "verified\n"
-            assert "Use the word verified." in str(coder.requests[2].messages)
+            assert len(coder.requests) == 3
+            assert "Use the word verified." in str(coder.requests[1].messages)
             assert "Added evidence.txt with the verified text." in str(
                 coordinator.requests[2].messages
             )
@@ -247,12 +247,13 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             root_tools = {tool.name: tool for tool in coordinator.requests[0].tools}
             coder_tools = {tool.name: tool for tool in coder.requests[0].tools}
             assert set(root_tools) == lifecycle
-            assert lifecycle | {"apply_patch", "read_file", "exec"} <= set(coder_tools)
-            assert "run_agent" not in coder_tools
-            assert "builtin:coding_worker" in str(root_tools["start_agent"])
-            assert "builtin:worker" not in str(root_tools["start_agent"])
-            assert "builtin:worker" in str(coder_tools["start_agent"])
-            assert "builtin:coding_worker" not in str(coder_tools["start_agent"])
+            assert {"apply_patch", "read_file", "exec", "run_agent"} <= set(coder_tools)
+            assert not (set(coder_tools) & lifecycle)
+            assert "builtin:subagent" in str(root_tools["start_agent"])
+            assert "builtin:helper" not in str(root_tools["start_agent"])
+            assert "builtin:helper" in str(coder_tools["run_agent"])
+            assert "builtin:subagent" not in str(coder_tools["run_agent"])
+            assert "builtin:worker" not in str(coder_tools["run_agent"])
             assert {tool.name for tool in helper.requests[0].tools} == {
                 "read_file",
                 "list_files",
@@ -265,7 +266,9 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             assert "Keep the example change small." in str(
                 coder.requests[0].system_prompt
             )
-            assert "Persistent worker role" in str(coder.requests[0].system_prompt)
+            assert "general-purpose persistent subagent" in str(
+                coder.requests[0].system_prompt
+            )
             assert [
                 coordinator.settings[0].model,
                 coder.settings[0].model,
@@ -287,6 +290,7 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
                 accepted.execution_id, summary.root_workflow_id
             )
             worker = await connection.workflow_state(accepted.execution_id, agent_id)
+            assert worker.definition_ref == "builtin:subagent"
             display = presentation.resolve_display(
                 worker, ancestors=[root.presentation]
             )
@@ -310,13 +314,31 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             )
             followup = await pending(connection, accepted.execution_id)
             await reply(connection, followup, "Ask the same worker to recall the edit.")
-            while len(coder.requests) < 5:
+            while not any(
+                "I remember the earlier edit." in str(item.messages)
+                for item in coordinator.requests[3:]
+            ):
                 await asyncio.sleep(0.01)
+            followup_round = coder.requests[3]
             assert "Added evidence.txt with the verified text." in str(
-                coder.requests[4].messages
+                followup_round.messages
             )
-            assert "Recall the previous change." in str(coder.requests[4].messages)
+            assert "Recall the previous change." in str(followup_round.messages)
             assert factory.call_count == 3
+            waiting = await pending(connection, accepted.execution_id)
+
+    requests = [len(backend.requests) for backend in (coordinator, coder, helper)]
+    with patch.object(
+        provider, "ConnectProvider", side_effect=[coordinator, coder, helper]
+    ):
+        async with client.embedded(tmp_path) as connection:
+            restored = await pending(connection, accepted.execution_id)
+            assert restored.request_id == waiting.request_id
+            assert [
+                len(backend.requests) for backend in (coordinator, coder, helper)
+            ] == requests
+            await connection.stop(accepted.execution_id)
+            await settled(connection, accepted.execution_id)
 
 
 async def test_parent_delegates_then_patches_and_resumes(tmp_path: Path) -> None:

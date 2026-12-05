@@ -250,10 +250,12 @@ For delegated coding, use the same chat flow with `builtin:coordinator`:
 uv run vops-runner client --port 8765 execution start builtin:coordinator
 ```
 
-The `strong` coordinator can only manage workers. It delegates coding and testing
-to a `medium` `builtin:coding_worker`, which can ask the existing weak
-`builtin:worker` for read-only research. Workers keep their conversation for
-follow-up tasks. The coordinator can react to results while waiting for chat.
+The `strong` coordinator can only manage subagents. It delegates tasks to a
+`medium` `builtin:subagent`, which keeps its conversation for follow-ups. The
+subagent can research, analyze, or edit as directed. It can call the existing weak
+`builtin:helper` through `run_agent` for a one-shot, read-only report, but does not
+start persistent children. The coordinator can react to results while waiting
+for chat.
 Configure suitable models for the three tiers and use normal tool approvals.
 No tool-collection changes are required for this workflow.
 

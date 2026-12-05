@@ -324,6 +324,8 @@ async def test_builtin_catalog_without_local_directory(tmp_path: Path) -> None:
         "builtin:helper",
     ]
     assert catalog.errors == []
-    assert not (await resolver.discover(query="coding_worker")).workflows
-    worker = await resolver.describe("builtin:coding_worker")
-    assert worker.agent_task_schema is not None
+    assert not (await resolver.discover(query="builtin:subagent")).workflows
+    subagent = await resolver.describe("builtin:subagent")
+    assert subagent.agent_task_schema is not None
+    with pytest.raises(ValueError, match="unknown built-in workflow"):
+        await resolver.resolve("builtin:coding_worker")
