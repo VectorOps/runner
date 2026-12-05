@@ -4,6 +4,7 @@ import json
 import connect
 import pydantic
 
+from tests.fixtures import probe
 from vectorops.runner.api import composition, tools
 import vectorops.runner.api.builtin_tools.agents as agent_tools
 from vectorops.runner.api.builtin_tools.agents import (
@@ -13,6 +14,16 @@ from vectorops.runner.api.builtin_tools.agents import (
 )
 from vectorops.runner.runner.context import WorkflowExecutionContext
 from vectorops.runner.runner.errors import ActivityError
+
+
+@composition.activity()
+async def block_until_stop(ctx, level: int) -> None:
+    probe.current.active += 1
+    probe.current.started.put_nowait(level)
+    try:
+        await probe.current.gate.wait()
+    finally:
+        probe.current.active -= 1
 
 
 @composition.workflow(
@@ -32,6 +43,8 @@ async def worker(ctx):
             raise ValueError("private exception details")
         if value == "block":
             await asyncio.Event().wait()
+        if value == "tracked_block":
+            await block_until_stop(2)
         if value == "reply_then_fail":
             await ctx.agent.reply(task, 7)
             raise ValueError("after a committed reply")
@@ -133,10 +146,11 @@ async def start(ctx, value, **kwargs):
 
 @composition.workflow()
 async def two_turns(ctx):
-    first = await start(ctx, 2, description="counter")
+    await start(ctx, 2, description="counter")
     event1 = await ctx.agent_operation("input")
-    agent = {"agent_id": first["agent_id"]}
     status = await list_agents_tool().execute_workflow(ctx, {})
+    listing = json.loads(status.content[0].text)
+    agent = {"agent_id": listing["agents"][0]["workflow_id"]}
     followup = await send_agent_tool().execute_workflow(
         ctx, {**agent, "input": {"value": 3}}
     )
@@ -145,7 +159,7 @@ async def two_turns(ctx):
     return [
         event1,
         event2,
-        json.loads(status.content[0].text),
+        listing,
         json.loads(followup.content[0].text),
         json.loads(stopped.content[0].text),
     ]
@@ -189,6 +203,22 @@ async def parallel(ctx):
     result = await ctx.agent_operation("input")
     await stop_agent_tool().execute_workflow(ctx, {"agent_id": slow["agent_id"]})
     return [fast, result]
+
+
+@composition.workflow()
+async def nesting_worker(ctx):
+    await ctx.mailbox.receive("tasks")
+    await start(ctx, "tracked_block")
+    await block_until_stop(1)
+
+
+@composition.workflow()
+async def stop_nested_execution(ctx):
+    child = await ctx.spawn_workflow(
+        "agent_turns:nesting_worker", persistent_agent=True
+    )
+    await ctx.agent_operation("send", agent_id=child.workflow_id, input={})
+    return await ctx.agent_operation("input")
 
 
 @composition.workflow()

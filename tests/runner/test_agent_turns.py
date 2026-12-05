@@ -8,6 +8,7 @@ import connect
 import pytest
 
 from tests.runner.test_branching import path
+from tests.fixtures.probe import ExecutionProbe
 from vectorops.runner import models
 from vectorops.runner.runner import branching, mailbox, session
 from vectorops.runner.runner.errors import ReplayMismatchError
@@ -255,6 +256,8 @@ async def test_agent_turns_continue_and_stop_idle(agent_runner: WorkflowRunner) 
     )
     assert [first["event"]["result"], second["event"]["result"]] == [2, 5]
     assert listing["agents"][0]["status"] == "idle"
+    assert listing["agents"][0]["workflow_status"] == "waiting"
+    assert listing["agents"][0]["workflow_id"] == first["event"]["agent_id"]
     assert followup["agent_id"] == first["event"]["agent_id"]
     assert followup["turn_id"] != first["event"]["turn_id"]
     assert stopped["status"] == "closed"
@@ -268,6 +271,7 @@ async def test_failure_is_delivered_without_reply(agent_runner: WorkflowRunner) 
     assert response["event"]["status"] == "failed"
     assert "private exception details" not in str(response)
     assert agents[0]["status"] == "closed"
+    assert agents[0]["workflow_status"] == "failed"
     assert unread == []
 
 
@@ -276,6 +280,28 @@ async def test_running_agent_stop_and_ownership(agent_runner: WorkflowRunner) ->
     assert rejected == ["agent is busy", "unknown agent", "agent is closed"]
     assert event["event"]["status"] == "cancelled"
     assert agents[0]["status"] == "closed"
+    assert agents[0]["workflow_status"] == "cancelled"
+
+
+async def test_stopping_parent_execution_stops_nested_agents(
+    agent_runner: WorkflowRunner, execution_probe: ExecutionProbe
+) -> None:
+    task = asyncio.create_task(agent_runner.run("agent_turns:stop_nested_execution"))
+    try:
+        started = {
+            await asyncio.wait_for(execution_probe.started.get(), 5) for _ in range(2)
+        }
+        assert started == {1, 2}
+        assert execution_probe.active == 2
+        execution_id = str(agent_runner.last_execution_id)
+        await agent_runner.stop_execution(execution_id)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert execution_probe.active == 0
+        assert (await agent_runner.execution_state(execution_id)).status == "cancelled"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_fast_worker_reports_while_other_worker_runs(

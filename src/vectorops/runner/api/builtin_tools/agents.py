@@ -202,7 +202,9 @@ def send_agent_tool() -> AgentTool:
 @register_tool("list_agents")
 def list_agents_tool() -> AgentTool:
     return AgentTool(
-        "list_agents", "List persistent children and their current status.", Arguments
+        "list_agents",
+        "List owned persistent children with their IDs and workflow status. Use an ID from this list with send_agent or stop_agent.",
+        Arguments,
     )
 
 
@@ -210,6 +212,6 @@ def list_agents_tool() -> AgentTool:
 def stop_agent_tool() -> AgentTool:
     return AgentTool(
         "stop_agent",
-        "Stop and close an owned persistent child, even when idle. A closed child cannot accept new tasks.",
+        "Stop and close an owned persistent child by its agent_id from list_agents. This also stops its children. A closed child cannot accept new tasks.",
         Owned,
     )

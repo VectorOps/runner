@@ -110,6 +110,17 @@ class AgentTurns:
             for event in self.events(agent, include_delivered=True)
         )
 
+    def workflow_status(self, agent: Agent) -> str:
+        """Describe worker execution independently of pending result delivery."""
+        if agent.terminal is not None:
+            return agent.terminal.outcome.kind
+        turn = agent.turn_id
+        if turn is None or turn in self.replies:
+            return "waiting"
+        if self.received.get(agent.config.id) != turn:
+            return "queued"
+        return "running"
+
     def observe(self, step: models.WorkflowStep) -> None:
         if not isinstance(step.operation, models.StepOperation) or not isinstance(
             step.outcome, models.StepCompleted
@@ -294,6 +305,8 @@ class AgentHandler:
                     return [
                         {
                             "agent_id": agent.config.id,
+                            "workflow_id": agent.config.id,
+                            "workflow_status": self.turns.workflow_status(agent),
                             "turn_id": agent.turn_id,
                             "label": agent.label,
                             "status": (

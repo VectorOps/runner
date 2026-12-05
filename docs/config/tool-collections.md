@@ -78,8 +78,15 @@ tools = ["start_agent", "send_agent", "list_agents", "stop_agent"]
 No separate workflow setting is required. `start_agent` and `send_agent`
 acknowledge a durable task without waiting for its result. Results and failures
 can wake an idle parent without closing a pending chat request.
-`list_agents` shows owned workers; `stop_agent` closes a worker and cancels any
-unfinished work. `builtin:worker` accepts `{"task": "..."}` and retains its helper
+`list_agents` returns IDs for owned persistent workers. Pass an `agent_id` from
+that list to `stop_agent` to close that worker and cancel its unfinished work
+and children. The list includes `workflow_id` (the same ID), `status` for task
+admission (`idle`, `busy`, or `closed`), and `workflow_status` (`waiting`,
+`queued`, `running`, `completed`, `failed`, or `cancelled`). A worker with a
+reply pending delivery can be `waiting` but still `busy` for task admission.
+Stopping the parent execution also stops its children.
+
+`builtin:worker` accepts `{"task": "..."}` and retains its helper
 conversation across tasks. Existing `run_agent` delegation remains one-shot.
 
 ## Registered factories
