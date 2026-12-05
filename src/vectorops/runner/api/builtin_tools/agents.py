@@ -181,6 +181,12 @@ async def start_agent_tool(config: SubworkflowConfig) -> AgentTool:
         if ctx.workflow.agent_contract_version == 1
         else []
     )
+    return start_agent_binding(references, descriptors)
+
+
+def start_agent_binding(
+    references: tuple[str, ...], descriptors: Sequence[definitions.WorkflowDescriptor]
+) -> AgentTool:
     return AgentTool(
         "start_agent",
         "Start a persistent child and submit its initial task. It retains its state "

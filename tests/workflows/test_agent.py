@@ -246,7 +246,7 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             lifecycle = {"start_agent", "send_agent", "list_agents", "stop_agent"}
             root_tools = {tool.name: tool for tool in coordinator.requests[0].tools}
             coder_tools = {tool.name: tool for tool in coder.requests[0].tools}
-            assert set(root_tools) == lifecycle
+            assert set(root_tools) == lifecycle | {"run_agent"}
             assert {"apply_patch", "read_file", "exec", "run_agent"} <= set(coder_tools)
             assert not (set(coder_tools) & lifecycle)
             assert "builtin:subagent" in str(root_tools["start_agent"])
@@ -257,6 +257,7 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
                 root_tools["send_agent"].description or ""
             )
             assert "builtin:helper" not in str(root_tools["start_agent"])
+            assert "builtin:helper" in str(root_tools["run_agent"])
             assert "builtin:helper" in str(coder_tools["run_agent"])
             assert "builtin:subagent" not in str(coder_tools["run_agent"])
             assert "builtin:worker" not in str(coder_tools["run_agent"])
@@ -345,6 +346,69 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             ] == requests
             await connection.stop(accepted.execution_id)
             await settled(connection, accepted.execution_id)
+
+
+@pytest.mark.parametrize("override", [False, True])
+async def test_coordinator_uses_available_configured_workflows(
+    tmp_path: Path, override: bool
+) -> None:
+    configure(
+        tmp_path,
+        tmp_path,
+        "[components.workflows.agent]\n"
+        'agents = ["builtin:subagent", "missing:main", "research:allowed"]\n'
+        "[components.tools.collections.coordinator]\n"
+        'tools = ["exec"]\n'
+        "[components.tools.collections.coordinator.config.start_agent]\n"
+        'references = ["builtin:worker", "builtin:helper", "missing:main"]\n'
+        + (
+            "[components.tools.collections.coordinator.config.run_agent]\n"
+            'references = ["research:override"]\n'
+            if override
+            else ""
+        ),
+    )
+    workflows = tmp_path / "workflows"
+    workflows.mkdir()
+    (workflows / "research.py").write_text(
+        'async def allowed(ctx):\n    return "Configured report."\n'
+        'async def override(ctx):\n    return "Override report."\n'
+    )
+    selected = "research:override" if override else "research:allowed"
+    backend = FakeProvider(
+        [call("run_agent", {"reference": selected}), answer("Done.")]
+    )
+    with patch.object(provider, "ConnectProvider", return_value=backend):
+        async with client.embedded(tmp_path) as connection, asyncio.timeout(10):
+            accepted = await connection.start(
+                protocol.Start(reference="builtin:coordinator", idempotency_key="start")
+            )
+            await reply(
+                connection,
+                await pending(connection, accepted.execution_id),
+                "Research this.",
+            )
+            while len(backend.requests) < 2:
+                await asyncio.sleep(0.01)
+            bindings = {tool.name: tool for tool in backend.requests[0].tools}
+            assert set(bindings) == {
+                "start_agent",
+                "send_agent",
+                "list_agents",
+                "stop_agent",
+                "run_agent",
+            }
+            assert "builtin:worker" in str(bindings["start_agent"])
+            assert all(
+                ref not in str(bindings["start_agent"])
+                for ref in ("builtin:helper", "builtin:subagent", "missing:main")
+            )
+            assert selected in str(bindings["run_agent"])
+            assert "builtin:subagent" not in str(bindings["run_agent"])
+            assert "missing:main" not in str(bindings["run_agent"])
+            assert ("Override report." if override else "Configured report.") in str(
+                backend.requests[1].messages
+            )
 
 
 async def test_parent_delegates_then_patches_and_resumes(tmp_path: Path) -> None:

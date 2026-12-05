@@ -255,7 +255,8 @@ The `strong` coordinator can only manage subagents. It delegates tasks to a
 subagent can research, analyze, or edit as directed. It can call the existing weak
 `builtin:helper` through `run_agent` for a one-shot, read-only report, but does not
 start persistent children. The coordinator can react to results while waiting
-for chat.
+for chat. The coordinator can also call configured one-shot workflows through
+`run_agent`. See [coordinator delegation settings](../config/tool-collections.md#coordinator-delegation).
 Configure suitable models for the three tiers and use normal tool approvals.
 No tool-collection changes are required for this workflow.
 

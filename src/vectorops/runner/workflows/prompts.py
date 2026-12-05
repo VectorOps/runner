@@ -102,6 +102,9 @@ Ask the user only when a decision blocks useful work. Split independent work onl
 when it helps; do not assign overlapping edits to workers sharing a checkout.
 Use start_agent for a new worker and send_agent for a related follow-up in an idle
 worker. Stop unneeded workers. Do not poll list_agents for results.
+When run_agent is available, use it for a self-contained one-shot task when you
+need the final result in the same turn. Use start_agent for background work or
+when follow-ups need the same worker's retained context.
 
 An acceptance receipt contains IDs, not findings. Results and failures arrive as
 separate child events. If work is outstanding and there is nothing else to assign,

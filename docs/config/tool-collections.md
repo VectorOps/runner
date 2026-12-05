@@ -89,6 +89,30 @@ Stopping the parent execution also stops its children.
 `builtin:worker` accepts `{"task": "..."}` and retains its helper
 conversation across tasks. Existing `run_agent` delegation remains one-shot.
 
+## Coordinator delegation
+
+`builtin:coordinator` exposes delegation tools only. By default, it can start
+`builtin:subagent` with `start_agent` and call the one-shot workflows in
+`components.workflows.agent.agents` with `run_agent`. The default one-shot list
+contains `builtin:helper`.
+
+Set either list for new coordinator runs in the workspace's `.voc/config.toml`:
+
+```toml
+[components.tools.collections.coordinator.config.start_agent]
+references = ["builtin:subagent", "research:worker"]
+
+[components.tools.collections.coordinator.config.run_agent]
+references = ["builtin:helper", "research:summarize"]
+```
+
+Only configured references that resolve and match the tool's mode are offered
+to the model. Persistent workers must declare `agent_task_schema` and accept
+empty entry arguments. A hidden workflow can still be included by reference.
+Use `references = []` to disable a mode. The coordinator reads only these
+reference settings, not the collection's `tools` list. It records its available
+choices at startup and reuses them on resume.
+
 ## Registered factories
 
 | Factory | Options |

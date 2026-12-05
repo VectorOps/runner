@@ -34,7 +34,8 @@ class WorkflowDescriptor(pydantic.BaseModel):
         """Compatibility alias for schema-only preflight_input."""
         self.preflight_input(arguments)
 
-    def preflight_agent_task(self, arguments: dict[str, pydantic.JsonValue]) -> None:
+    def preflight_agent_start(self) -> dict[str, pydantic.JsonValue]:
+        """Return the task schema if the worker can start without entry arguments."""
         schema = self.agent_task_schema
         if schema is None:
             raise ValueError(f"{self.reference} does not declare an agent_task_schema")
@@ -44,7 +45,10 @@ class WorkflowDescriptor(pydantic.BaseModel):
             raise ValueError(
                 f"{self.reference} cannot start without entry arguments"
             ) from exc
-        input_schema.validate(schema, arguments, field="task")
+        return schema
+
+    def preflight_agent_task(self, arguments: dict[str, pydantic.JsonValue]) -> None:
+        input_schema.validate(self.preflight_agent_start(), arguments, field="task")
 
 
 def input_model(func: Callable[..., object]) -> type[pydantic.BaseModel]:
