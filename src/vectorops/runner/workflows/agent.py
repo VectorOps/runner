@@ -24,21 +24,20 @@ from vectorops.runner.workflows.tools import default_collections
 )
 async def agent(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
     """Retain one conversation and plan, refreshing model settings each turn."""
-    schema = settings.LegacyAgentSettings if ctx.version < 8 else settings.AgentSettings
-    options = schema.model_validate(
-        await get_config(ctx, "workflows.agent", {}, model=schema)
+    options = settings.AgentSettings.model_validate(
+        await get_config(
+            ctx,
+            "workflows.agent",
+            {},
+            model=settings.AgentSettings,
+            contract_digest=settings.AgentSettings.configuration_contract,
+        )
     )
     prompt_context = await context.load_context()
-    legacy = (
-        tuple(options.persistent_agents)
-        if ctx.version == 7 and isinstance(options, settings.LegacyAgentSettings)
-        else ()
-    )
     defaults = default_collections(
         options.agents,
         include_mcp=ctx.version >= 3,
         include_web_fetch=ctx.version >= 4,
-        persistent_agents=legacy,
     )
     bindings: list[tools.ToolBinding] = []
     selected = None
@@ -49,13 +48,9 @@ async def agent(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
     else:
         selected = await tools.load_tool_set(options.tool_collection, defaults=defaults)
 
-    persistent = (
-        bool(legacy)
-        if ctx.version < 8
-        else any(
-            isinstance(binding, AgentTool)
-            for binding in (selected.bindings if selected is not None else bindings)
-        )
+    persistent = ctx.version >= 8 and any(
+        isinstance(binding, AgentTool)
+        for binding in (selected.bindings if selected is not None else bindings)
     )
 
     async def agent_events() -> list[connect.UserMessage]:

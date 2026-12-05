@@ -15,9 +15,11 @@ from tests.fixtures import sources
 from tests.fixtures.user_input import reply
 from vectorops.runner import global_config, presentation, skills
 from vectorops.runner.api import tools
+from vectorops.runner.api.configuration import get_config
 from vectorops.runner.api.llm import provider
 from vectorops.runner.control import client, protocol
 from vectorops.runner.runner import mailbox
+from vectorops.runner.runner.context import WorkflowExecutionContext
 from vectorops.runner.runner.errors import ActivityError
 from vectorops.runner.runner.workflow import WorkflowRunner
 from vectorops.runner.workflows import registry, settings, tools as workflow_tools
@@ -608,6 +610,73 @@ async def test_agent_web_fetch_defaults_and_versioned_resume(
             await pending(connection, accepted.execution_id)
             assert len(backend.requests) == 2
             assert {tool.name for tool in backend.requests[-1].tools} == names
+            await connection.stop(accepted.execution_id)
+            await settled(connection, accepted.execution_id)
+
+
+@pytest.mark.parametrize("version", [5, 6, 8])
+async def test_agent_replays_recorded_settings_contract(
+    tmp_path: Path, version: int
+) -> None:
+    configure(
+        tmp_path,
+        tmp_path,
+        (
+            '[components.tools.collections.agent]\ntools = ["start_agent", "send_agent"]\n'
+            if version == 8
+            else ""
+        ),
+    )
+    backend = FakeProvider([answer("done"), answer("continued")])
+    workflows = {
+        **registry.WORKFLOWS,
+        "agent": replace(registry.agent, version=version),
+    }
+
+    async def historical_get_config(
+        ctx: WorkflowExecutionContext,
+        name: str,
+        default: pydantic.JsonValue,
+        *,
+        model: type[settings.AgentSettings],
+        contract_digest: str,
+    ) -> pydantic.JsonValue:
+        assert name == "workflows.agent"
+        return await get_config(
+            ctx,
+            name,
+            default,
+            model=settings.AgentSettings,
+            contract_digest="09ce45b5d8167129ef792c74b2b76b194637972068de36886f7dccea342f3f3b",
+        )
+
+    with patch.object(provider, "ConnectProvider", return_value=backend):
+        with (
+            patch.object(registry, "WORKFLOWS", workflows),
+            patch(
+                "vectorops.runner.workflows.agent.get_config",
+                side_effect=historical_get_config,
+            ),
+        ):
+            async with client.embedded(tmp_path) as connection:
+                accepted = await connection.start(
+                    protocol.Start(reference="builtin:agent", idempotency_key="start")
+                )
+                await reply(
+                    connection,
+                    await pending(connection, accepted.execution_id),
+                    "hello",
+                )
+                waiting = await pending(connection, accepted.execution_id)
+        async with client.embedded(tmp_path) as connection:
+            restored = await pending(connection, accepted.execution_id)
+            assert restored.request_id == waiting.request_id
+            assert len(backend.requests) == 1
+            await reply(connection, restored, "continue")
+            await pending(connection, accepted.execution_id)
+            assert len(backend.requests) == 2
+            names = {tool.name for tool in backend.requests[-1].tools}
+            assert ("start_agent" in names) is (version == 8)
             await connection.stop(accepted.execution_id)
             await settled(connection, accepted.execution_id)
 

@@ -1,7 +1,7 @@
 """Standard workflow defaults from components.workflows.defaults."""
 
 from enum import Enum
-from typing import Literal, Optional
+from typing import ClassVar, Literal, Optional
 
 import connect
 import pydantic
@@ -70,6 +70,9 @@ class PromptSettings(pydantic.BaseModel):
 
 
 class AgentSettings(PromptSettings):
+    configuration_contract: ClassVar[str] = (
+        "09ce45b5d8167129ef792c74b2b76b194637972068de36886f7dccea342f3f3b"
+    )
     model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
     agents: list[str] = pydantic.Field(default_factory=lambda: ["builtin:helper"])
@@ -84,17 +87,6 @@ class AgentSettings(PromptSettings):
         if len(set(references)) != len(references):
             raise ValueError("agent references must be unique")
         return references
-
-
-class LegacyAgentSettings(AgentSettings):
-    """Read the opt-in field only for saved older workflows."""
-
-    persistent_agents: list[str] = pydantic.Field(default_factory=list)
-
-    @pydantic.field_validator("persistent_agents", mode="after")
-    @classmethod
-    def validate_persistent_agents(cls, values: list[str]) -> list[str]:
-        return cls.validate_agents(values)
 
 
 class HelperSettings(PromptSettings):
