@@ -183,7 +183,9 @@ async def start_agent_tool(config: SubworkflowConfig) -> AgentTool:
     )
     return AgentTool(
         "start_agent",
-        "Start a persistent child and accept its initial task. Results arrive separately as child events.",
+        "Start a persistent child and submit its initial task. It retains its state "
+        "between tasks. Use send_agent with the returned agent_id for follow-ups. "
+        "Results arrive separately as child events.",
         Start,
         references,
         descriptors,
@@ -194,7 +196,8 @@ async def start_agent_tool(config: SubworkflowConfig) -> AgentTool:
 def send_agent_tool() -> AgentTool:
     return AgentTool(
         "send_agent",
-        "Accept a new task for an idle persistent child. Does not wait for a result.",
+        "Submit a follow-up task to an idle persistent child by agent_id. "
+        "The same child continues with its retained state. Does not wait for a result.",
         Send,
     )
 

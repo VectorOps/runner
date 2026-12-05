@@ -250,6 +250,12 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
             assert {"apply_patch", "read_file", "exec", "run_agent"} <= set(coder_tools)
             assert not (set(coder_tools) & lifecycle)
             assert "builtin:subagent" in str(root_tools["start_agent"])
+            assert "retains its state between tasks" in (
+                root_tools["start_agent"].description or ""
+            )
+            assert "continues with its retained state" in (
+                root_tools["send_agent"].description or ""
+            )
             assert "builtin:helper" not in str(root_tools["start_agent"])
             assert "builtin:helper" in str(coder_tools["run_agent"])
             assert "builtin:subagent" not in str(coder_tools["run_agent"])
