@@ -9,7 +9,7 @@ from typing import Optional, TYPE_CHECKING
 
 import pydantic
 
-from vectorops.runner import models
+from vectorops.runner import input_schema, models
 from vectorops.runner.runner import context, handlers, mailbox
 from vectorops.runner.runner.errors import ReplayMismatchError
 
@@ -267,6 +267,13 @@ class AgentHandler:
                     raise AgentConflict("agent is closed")
                 if self.turns.busy(agent):
                     raise AgentConflict("agent is busy")
+                if (schema := agent.config.agent_task_schema) is not None:
+                    try:
+                        input_schema.validate(
+                            schema, operation.input["input"], field="task"
+                        )
+                    except input_schema.InputValidationError as exc:
+                        raise AgentConflict(str(exc)) from exc
                 return {"agent_id": agent.config.id, "turn_id": step.id}
             case "agent.receive":
                 agent = self.worker()

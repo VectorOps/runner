@@ -5,9 +5,9 @@ import inspect
 import typing
 
 import pydantic
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 
-from vectorops.runner import presentation as presentation_models
+from vectorops.runner import input_schema, presentation as presentation_models
 
 
 class WorkflowDescriptor(pydantic.BaseModel):
@@ -19,6 +19,9 @@ class WorkflowDescriptor(pydantic.BaseModel):
     kind: str = "workflow"
     version: int = pydantic.Field(default=1, ge=1)
     input_schema: dict[str, pydantic.JsonValue]
+    agent_task_schema: typing.Optional[dict[str, pydantic.JsonValue]] = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     presentation: presentation_models.WorkflowPresentation = pydantic.Field(
         default_factory=presentation_models.WorkflowPresentation
     )
@@ -30,6 +33,18 @@ class WorkflowDescriptor(pydantic.BaseModel):
     def validate_input(self, arguments: dict[str, pydantic.JsonValue]) -> None:
         """Compatibility alias for schema-only preflight_input."""
         self.preflight_input(arguments)
+
+    def preflight_agent_task(self, arguments: dict[str, pydantic.JsonValue]) -> None:
+        schema = self.agent_task_schema
+        if schema is None:
+            raise ValueError(f"{self.reference} does not declare an agent_task_schema")
+        try:
+            self.preflight_input({})
+        except ValidationError as exc:
+            raise ValueError(
+                f"{self.reference} cannot start without entry arguments"
+            ) from exc
+        input_schema.validate(schema, arguments, field="task")
 
 
 def input_model(func: Callable[..., object]) -> type[pydantic.BaseModel]:

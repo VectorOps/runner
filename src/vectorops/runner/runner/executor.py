@@ -73,6 +73,7 @@ class WorkflowExecutor:
                 "inbox_version": 1,
                 "child_cancellation_version": 1,
                 "compaction_version": 2,
+                "agent_contract_version": 1,
                 "created_at": configuration.created_at or timestamp(),
             }
         )
@@ -207,7 +208,13 @@ class WorkflowExecutor:
             inspect.signature(workflow).bind(context, **configuration.input)
         except Exception as exc:
             await self.history.save_workflow(configuration)
-            await session.fail(exc)
+            completion = await session.fail(exc)
+            if (
+                configuration.id in self.turns.agents
+                and continue_from_step_id is None
+                and isinstance(exc, (ImportError, SyntaxError, TypeError, ValueError))
+            ):
+                return completion
             raise
 
         async def invoke() -> pydantic.JsonValue:

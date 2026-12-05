@@ -1,5 +1,6 @@
 """Model-facing tools for an owned persistent child."""
 
+from collections.abc import Sequence
 import json
 from typing import Optional
 from uuid import UUID
@@ -7,9 +8,10 @@ from uuid import UUID
 import connect
 import pydantic
 
-from vectorops.runner.api import tool_contracts as tools
+from vectorops.runner.api import composition as c, definitions, tool_contracts as tools
 from vectorops.runner.api.tool_registry import register_tool
 from vectorops.runner.api.builtin_tools.subworkflows import SubworkflowConfig
+from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.runner import context, errors
 
 
@@ -39,13 +41,30 @@ class AgentTool(tools.WorkflowToolBinding):
         description: str,
         arguments: type[Arguments],
         references: tuple[str, ...] = (),
+        descriptors: Sequence[definitions.WorkflowDescriptor] = (),
     ) -> None:
         self.name = name
         self.arguments = arguments
         self.references = references
+        self._descriptors = {
+            descriptor.reference: descriptor for descriptor in descriptors
+        }
         schema = arguments.model_json_schema()
         if references:
             schema["properties"]["reference"]["enum"] = list(references)
+        if self._descriptors:
+            catalog = [
+                {
+                    "reference": descriptor.reference,
+                    "description": descriptor.description,
+                    "agent_task_schema": descriptor.agent_task_schema,
+                }
+                for descriptor in descriptors
+                if descriptor.agent_task_schema is not None
+            ]
+            description += " Persistent worker task contracts: " + json.dumps(
+                catalog, sort_keys=True
+            )
         self._definition = connect.ToolSpec.external(
             name=name, description=description, input_schema=schema
         )
@@ -68,6 +87,11 @@ class AgentTool(tools.WorkflowToolBinding):
             raise tools.ToolExecutionError(
                 "workflow is not an allowed persistent agent"
             )
+        if isinstance(parsed, Start) and self._descriptors:
+            try:
+                self._descriptors[parsed.reference].preflight_agent_task(parsed.input)
+            except ValueError as exc:
+                raise tools.ToolExecutionError(str(exc)) from exc
         return parsed
 
     def validate(self, arguments: dict[str, pydantic.JsonValue]) -> None:
@@ -82,11 +106,15 @@ class AgentTool(tools.WorkflowToolBinding):
         result: pydantic.JsonValue
         try:
             if isinstance(parsed, Start):
+                descriptor = self._descriptors.get(parsed.reference)
                 child = await ctx.spawn_workflow(
                     parsed.reference,
                     description=parsed.label,
                     worktree_id=parsed.worktree_id,
                     persistent_agent=True,
+                    agent_task_schema=(
+                        None if descriptor is None else descriptor.agent_task_schema
+                    ),
                 )
                 result = await ctx.agent_operation(
                     "send", agent_id=child.workflow_id, input=parsed.input
@@ -126,13 +154,39 @@ class StartAgentConfig(SubworkflowConfig):
     )
 
 
+@c.activity_wrapper(kind="agent.describe", version=1)
+async def _describe_agents(
+    call: c.ActivityCall, references: Sequence[str]
+) -> list[definitions.WorkflowDescriptor]:
+    resolver = c.workflow_context().project.resolver
+
+    async def invoke(ctx: ActivityExecutionContext) -> pydantic.JsonValue:
+        return [
+            (await resolver.describe(reference)).model_dump(mode="json")
+            for reference in references
+        ]
+
+    snapshot = await call.run(input={"references": list(references)}, invoke=invoke)
+    return pydantic.TypeAdapter(list[definitions.WorkflowDescriptor]).validate_python(
+        snapshot
+    )
+
+
 @register_tool("start_agent", config=StartAgentConfig)
-def start_agent_tool(config: SubworkflowConfig) -> AgentTool:
+async def start_agent_tool(config: SubworkflowConfig) -> AgentTool:
+    ctx = c.workflow_context()
+    references = tuple(config.references)
+    descriptors = (
+        await _describe_agents(references)
+        if ctx.workflow.agent_contract_version == 1
+        else []
+    )
     return AgentTool(
         "start_agent",
         "Start a persistent child and accept its initial task. Results arrive separately as child events.",
         Start,
-        tuple(config.references),
+        references,
+        descriptors,
     )
 
 

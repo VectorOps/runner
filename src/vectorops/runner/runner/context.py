@@ -67,6 +67,7 @@ class SpawnRequest:
         None
     )
     persistent_agent: bool = False
+    agent_task_schema: typing.Optional[dict[str, pydantic.JsonValue]] = None
 
 
 @dataclass(frozen=True)
@@ -260,6 +261,7 @@ class WorkflowExecutionContext:
             presentation_models.WorkflowPresentationOverride
         ] = None,
         persistent_agent: bool = False,
+        agent_task_schema: typing.Optional[dict[str, pydantic.JsonValue]] = None,
     ) -> ChildWorkflowHandle:
         response = await self.submitter.submit(
             SpawnRequest(
@@ -271,6 +273,7 @@ class WorkflowExecutionContext:
                 worktree_id,
                 presentation,
                 persistent_agent,
+                agent_task_schema,
             )
         )
         if response.kind != "spawn":

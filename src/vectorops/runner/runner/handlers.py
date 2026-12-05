@@ -274,6 +274,7 @@ class SpawnHandler:
                 or operation.worktree_id != request.worktree_id
                 or operation.persistent_agent != request.persistent_agent
                 or child.input != request.input
+                or child.agent_task_schema != request.agent_task_schema
                 or (
                     request.contract_kind is not None
                     and child.kind != request.contract_kind
@@ -285,6 +286,7 @@ class SpawnHandler:
                 id=uuid4().hex,
                 definition_ref=definition,
                 input=request.input,
+                agent_task_schema=request.agent_task_schema,
                 kind=(
                     "workflow"
                     if request.contract_kind is None

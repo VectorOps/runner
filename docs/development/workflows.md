@@ -179,16 +179,25 @@ Custom workflow-side tools can implement `tools.WorkflowToolBinding`; their
 
 ### Persistent workers
 
-An allowlisted persistent worker waits for tasks rather than taking the task as
-a workflow entry argument. Use `ctx.mailbox.receive("tasks")` and
-`ctx.agent.reply(task, result)` to implement the loop:
+Declare `agent_task_schema` to opt a workflow into persistent delegation. This
+JSON Schema describes mailbox tasks, not workflow entry arguments. The worker
+must be able to start without entry arguments. Use `ctx.mailbox.receive("tasks")`
+and `ctx.agent.reply(task, result)` to implement the loop:
 
 ```python
 from vectorops.runner.api import composition
 from vectorops.runner.runner.context import WorkflowExecutionContext
 
 
-@composition.workflow(kind="example.counter")
+@composition.workflow(
+    kind="example.counter",
+    agent_task_schema={
+        "type": "object",
+        "properties": {"value": {"type": "integer"}},
+        "required": ["value"],
+        "additionalProperties": False,
+    },
+)
 async def counter(ctx: WorkflowExecutionContext) -> None:
     total = 0
     while True:
@@ -198,8 +207,11 @@ async def counter(ctx: WorkflowExecutionContext) -> None:
 ```
 
 A reply publishes one result and does not wait for the parent to read it. Runner
-reports an uncaught worker failure to the owning parent. Idle workers wait
-without polling. `stop_agent` closes the worker; it cannot be sent another task.
+reports uncaught worker failures to the owning parent. Idle workers wait without
+polling. `stop_agent` closes the worker; it cannot be sent another task.
+`start_agent` rejects an undeclared worker or an invalid task before spawning.
+`send_agent` validates follow-ups against the schema saved when the worker was
+spawned. Use `start_agent`, not `run_agent`, for declared workers.
 Configure custom references alongside `builtin:worker` in the
 [persistent-agent allowlist](../config/tool-collections.md#defaults-and-overrides).
 

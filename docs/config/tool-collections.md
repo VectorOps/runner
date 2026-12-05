@@ -91,7 +91,7 @@ conversation across tasks. Existing `run_agent` delegation remains one-shot.
 | `worktree_create`, `worktree_list`, `worktree_delete` | None; see [worktrees](../usage/worktrees.md) |
 | `apply_patch` | `format`: `v4a` (default) or `patch` (SEARCH/REPLACE) |
 | `run_agent`, `subworkflow` | Required nonempty, unique `references` list |
-| `start_agent` | Optional nonempty, unique `references` list of persistent workflows; defaults to `["builtin:worker"]` |
+| `start_agent` | Optional nonempty, unique `references` list of workflows declaring `agent_task_schema`; defaults to `["builtin:worker"]` |
 | `send_agent`, `list_agents`, `stop_agent` | None |
 | `mcp` | Optional `selections`; omission selects enabled servers, `[]` selects none. Optional `component`, default `mcp` |
 

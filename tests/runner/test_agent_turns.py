@@ -1,13 +1,18 @@
 import asyncio
+import json
 from pathlib import Path
 import shutil
 from unittest.mock import patch
 
+import connect
 import pytest
 
 from tests.runner.test_branching import path
 from vectorops.runner import models
 from vectorops.runner.runner import branching, mailbox, session
+from vectorops.runner.runner.errors import ReplayMismatchError
+from vectorops.runner.runner.executor import WorkflowExecutor
+from vectorops.runner.runner.resolver import WorkflowResolver
 from vectorops.runner.runner.sqlite_history import SQLiteHistory
 from vectorops.runner.runner.workflow import WorkflowRunner
 
@@ -17,6 +22,231 @@ def agent_runner(workspace: Path) -> WorkflowRunner:
     example = Path(__file__).parents[1] / "fixtures/scripts/agent_turns.py"
     shutil.copyfile(example, workspace / "workflows/agent_turns.py")
     return WorkflowRunner(workspace)
+
+
+@pytest.fixture
+def mismatch_runner(workspace: Path, agent_runner: WorkflowRunner) -> WorkflowRunner:
+    (workspace / "config.toml").write_text(
+        "[components.tools.approval]\napprove_all = true\n"
+    )
+    return agent_runner
+
+
+@pytest.mark.parametrize("payload", [{"task": "Do work."}, {}])
+async def test_run_agent_with_persistent_worker(
+    mismatch_runner: WorkflowRunner,
+    payload: dict[str, str],
+) -> None:
+    result = connect.ToolResultMessage.model_validate(
+        await asyncio.wait_for(
+            mismatch_runner.run("agent_turns:run_mismatched", input={"input": payload}),
+            5,
+        )
+    )
+    assert result.is_error
+    assert result.content == [
+        connect.TextBlock(text="builtin:worker is a persistent worker; use start_agent")
+    ]
+    steps = await path(mismatch_runner, str(mismatch_runner.last_execution_id))
+    assert not any(step.operation.kind == "workflow.spawn" for step in steps)
+
+
+@pytest.mark.parametrize(
+    "reference, error",
+    [
+        ("builtin:helper", "does not declare an agent_task_schema"),
+        ("agent_turns:returns_once", "does not declare an agent_task_schema"),
+        ("agent_turns:requires_setup", "cannot start without entry arguments"),
+        ("builtin:worker", "input does not match the request contract"),
+    ],
+)
+async def test_start_agent_preflight_rejects_before_spawn(
+    mismatch_runner: WorkflowRunner,
+    reference: str,
+    error: str,
+) -> None:
+    result = await asyncio.wait_for(
+        mismatch_runner.run(
+            "agent_turns:start_mismatched",
+            input={"reference": reference, "input": {"unexpected": 3}},
+        ),
+        5,
+    )
+    assert isinstance(result, list)
+    (raw,) = result
+    tool_result = connect.ToolResultMessage.model_validate(raw)
+    assert tool_result.is_error
+    assert any(
+        error in block.text
+        for block in tool_result.content
+        if isinstance(block, connect.TextBlock)
+    )
+    steps = await path(mismatch_runner, str(mismatch_runner.last_execution_id))
+    assert not {"workflow.spawn", "agent.send"}.intersection(
+        step.operation.kind for step in steps
+    )
+
+
+@pytest.mark.parametrize("error", [ImportError, ReplayMismatchError, OSError])
+async def test_worker_load_failure_after_admission(
+    mismatch_runner: WorkflowRunner, error: type[Exception]
+) -> None:
+    define = WorkflowExecutor._definition
+    configure = WorkflowExecutor.configure
+    configured = False
+
+    async def uncached_worker(self, configuration):
+        nonlocal configured
+        result = await configure(self, configuration)
+        if configuration.definition_ref == "builtin:worker":
+            self._configured.pop(configuration.id)
+            configured = True
+        return result
+
+    async def fail_worker_load(self, reference):
+        if reference == "builtin:worker" and configured:
+            raise error("test worker startup error")
+        return await define(self, reference)
+
+    with (
+        patch.object(WorkflowExecutor, "configure", uncached_worker),
+        patch.object(WorkflowExecutor, "_definition", fail_worker_load),
+    ):
+        invocation = mismatch_runner.run(
+            "agent_turns:start_mismatched",
+            input={"reference": "builtin:worker", "input": {"task": "Review."}},
+        )
+        if error is not ImportError:
+            with pytest.raises(error, match="test worker startup error"):
+                await asyncio.wait_for(invocation, 5)
+            return
+        result = await asyncio.wait_for(invocation, 5)
+    assert isinstance(result, list)
+    raw, failure = result
+    reply = connect.ToolResultMessage.model_validate(raw)
+    assert not reply.is_error
+    text = reply.content[0]
+    assert isinstance(text, connect.TextBlock)
+    assert failure == {
+        "kind": "agent",
+        "event": {
+            "kind": "agent.turn.completed",
+            "status": "failed",
+            "summary": "Worker exited without completing its work.",
+            **json.loads(text.text),
+        },
+    }
+
+
+async def test_followup_uses_saved_task_schema_after_restart(
+    mismatch_runner: WorkflowRunner, workspace: Path
+) -> None:
+    task = asyncio.create_task(mismatch_runner.run("agent_turns:contracted_followup"))
+    try:
+        async with asyncio.timeout(5):
+            while mismatch_runner.last_execution_id is None:
+                await asyncio.sleep(0.01)
+        identifier = str(mismatch_runner.last_execution_id)
+        request, _ = await _chat_after_worker(mismatch_runner, identifier)
+        mismatch_runner.request_suspend(identifier)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    source = workspace / "workflows/agent_turns.py"
+    source.write_text(
+        source.read_text().replace('"type": "integer"', '"type": "string"', 1)
+    )
+    runner = WorkflowRunner(workspace)
+    started = asyncio.Event()
+    with patch.object(
+        WorkflowResolver,
+        "describe",
+        side_effect=AssertionError("unexpected live catalog lookup"),
+    ):
+        task = asyncio.create_task(runner.resume(identifier, on_started=started.set))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            await runner.answer_input(
+                mailbox.Answer(
+                    execution_id=identifier,
+                    request_id=request.request_id,
+                    response="continue",
+                    idempotency_key="answer",
+                )
+            )
+            result = await asyncio.wait_for(task, 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert isinstance(result, list)
+    description, first, rejected, followup = result
+    assert '"agent_task_schema"' in description and '"type": "integer"' in description
+    assert first["event"]["result"] == 2
+    error = connect.ToolResultMessage.model_validate(rejected)
+    assert error.is_error
+    assert error.content == [
+        connect.TextBlock(text="input does not match the request contract")
+    ]
+    assert followup["event"]["result"] == 5
+
+
+async def test_legacy_agent_resume_does_not_insert_a_catalog_step(
+    mismatch_runner: WorkflowRunner, workspace: Path
+) -> None:
+    ready = asyncio.Event()
+    original_configure = WorkflowExecutor.configure
+    original_deliver = session.ExecutionSession._deliver
+
+    async def legacy_configure(self, configuration):
+        configured = await original_configure(self, configuration)
+        return configured.model_copy(update={"agent_contract_version": None})
+
+    async def pause_result_delivery(self, invocation, *, replay=False):
+        if not replay and invocation.step.operation.kind == "agent.input":
+            ready.set()
+            await asyncio.Event().wait()
+        return await original_deliver(self, invocation, replay=replay)
+
+    with (
+        patch.object(WorkflowExecutor, "configure", legacy_configure),
+        patch.object(session.ExecutionSession, "_deliver", pause_result_delivery),
+    ):
+        task = asyncio.create_task(
+            mismatch_runner.run(
+                "agent_turns:start_mismatched",
+                input={"reference": "agent_turns:returns_once", "input": {}},
+            )
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            identifier = str(mismatch_runner.last_execution_id)
+            mismatch_runner.request_suspend(identifier)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    runner = WorkflowRunner(workspace)
+    with patch.object(
+        WorkflowResolver,
+        "describe",
+        side_effect=AssertionError("unexpected catalog lookup"),
+    ):
+        result = await asyncio.wait_for(runner.resume(identifier), 5)
+    assert isinstance(result, list)
+    receipt, failed_turn = result
+    assert not connect.ToolResultMessage.model_validate(receipt).is_error
+    assert failed_turn["event"]["status"] == "failed"
+    assert not any(
+        step.operation.kind == "agent.describe"
+        for step in await path(runner, identifier)
+    )
 
 
 async def test_agent_turns_continue_and_stop_idle(agent_runner: WorkflowRunner) -> None:

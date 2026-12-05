@@ -80,6 +80,10 @@ class SubworkflowTool(tools.WorkflowToolBinding):
                 raise tools.ToolExecutionError(
                     f"workflow is not available: {parsed.reference}"
                 )
+            if descriptor.agent_task_schema is not None:
+                raise tools.ToolExecutionError(
+                    f"{parsed.reference} is a persistent worker; use start_agent"
+                )
             descriptor.preflight_input(parsed.input)
             return parsed
         except (pydantic.ValidationError, ValidationError) as exc:

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import wraps
 import inspect
@@ -14,7 +15,7 @@ import typing
 
 import pydantic
 
-from vectorops.runner import models, presentation as presentation_models
+from vectorops.runner import input_schema, models, presentation as presentation_models
 from vectorops.runner.api import definitions
 from vectorops.runner.runner.activity_context import ActivityExecutionContext
 from vectorops.runner.runner.context import (
@@ -387,6 +388,7 @@ class WorkflowDefinition(typing.Generic[P, T]):
     presentation: presentation_models.WorkflowPresentation = field(
         default_factory=presentation_models.WorkflowPresentation
     )
+    agent_task_schema: typing.Optional[dict[str, pydantic.JsonValue]] = None
 
     def describe(self, reference: str) -> definitions.WorkflowDescriptor:
         return definitions.WorkflowDescriptor(
@@ -396,6 +398,7 @@ class WorkflowDefinition(typing.Generic[P, T]):
             kind=self.kind,
             version=self.version,
             input_schema=definitions.input_model(self.func).model_json_schema(),
+            agent_task_schema=self.agent_task_schema,
             presentation=self.presentation.model_copy(deep=True),
         )
 
@@ -447,6 +450,7 @@ def workflow(
     version: int = 1,
     hidden: bool = False,
     presentation: typing.Optional[presentation_models.WorkflowPresentation] = None,
+    agent_task_schema: typing.Optional[dict[str, pydantic.JsonValue]] = None,
 ) -> Callable[
     [Callable[typing.Concatenate[WorkflowExecutionContext, P], Awaitable[T]]],
     WorkflowDefinition[P, T],
@@ -484,6 +488,9 @@ def workflow(
             kind=_contract_kind(func, kind, namespace, "workflow"),
             version=version,
         )
+        schema = deepcopy(agent_task_schema)
+        if schema is not None:
+            input_schema.validator(schema)
         return WorkflowDefinition(
             func,
             name if name is not None else f"{module_name}.{func.__qualname__}",
@@ -496,6 +503,7 @@ def workflow(
                 if presentation is not None
                 else presentation_models.WorkflowPresentation()
             ),
+            schema,
         )
 
     return decorate

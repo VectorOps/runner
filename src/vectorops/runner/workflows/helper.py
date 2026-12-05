@@ -13,6 +13,11 @@ from vectorops.runner.workflows.tools import default_collections
 Task = Annotated[str, pydantic.Field(min_length=1, max_length=65536, pattern=r"\S")]
 
 
+class WorkerTask(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid")
+    task: Task
+
+
 @composition.workflow(
     name="Helper",
     description=(
@@ -28,13 +33,18 @@ async def helper(ctx: WorkflowExecutionContext, task: Task) -> pydantic.JsonValu
     return await _turn(conversation, bindings, options, task)
 
 
-@composition.workflow(name="Persistent helper", kind="builtin.worker")
+@composition.workflow(
+    name="Persistent helper",
+    description="Read-only research and review with context retained across tasks.",
+    kind="builtin.worker",
+    agent_task_schema=WorkerTask.model_json_schema(),
+)
 async def worker(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
     """Retain a helper conversation across tasks from its owning workflow."""
     conversation, bindings, options = await _setup(ctx)
     while True:
         task = await ctx.mailbox.receive("tasks")
-        text = pydantic.TypeAdapter(Task).validate_python(task.input.get("task"))
+        text = WorkerTask.model_validate(task.input).task
         await ctx.agent.reply(task, await _turn(conversation, bindings, options, text))
 
 

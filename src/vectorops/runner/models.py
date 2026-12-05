@@ -44,6 +44,12 @@ class Workflow(_JsonModel):
     inbox_version: typing.Optional[typing.Literal[1]] = None
     child_cancellation_version: typing.Optional[typing.Literal[1]] = None
     compaction_version: typing.Optional[typing.Literal[1, 2, 3]] = None
+    agent_contract_version: typing.Optional[typing.Literal[1]] = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    agent_task_schema: typing.Optional[dict[str, pydantic.JsonValue]] = pydantic.Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     created_at: typing.Optional[str] = None
     name: typing.Optional[str] = pydantic.Field(default=None, min_length=1)
     description: typing.Optional[str] = pydantic.Field(

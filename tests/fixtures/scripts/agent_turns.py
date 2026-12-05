@@ -1,16 +1,28 @@
 import asyncio
 import json
 
-from vectorops.runner.api import composition
+import connect
+import pydantic
+
+from vectorops.runner.api import composition, tools
+import vectorops.runner.api.builtin_tools.agents as agent_tools
 from vectorops.runner.api.builtin_tools.agents import (
     list_agents_tool,
     send_agent_tool,
     stop_agent_tool,
 )
+from vectorops.runner.runner.context import WorkflowExecutionContext
 from vectorops.runner.runner.errors import ActivityError
 
 
-@composition.workflow()
+@composition.workflow(
+    agent_task_schema={
+        "type": "object",
+        "properties": {"value": {"type": "integer"}},
+        "required": ["value"],
+        "additionalProperties": False,
+    }
+)
 async def worker(ctx):
     total = 0
     while True:
@@ -25,6 +37,89 @@ async def worker(ctx):
             raise ValueError("after a committed reply")
         total += value
         await ctx.agent.reply(task, total)
+
+
+@composition.workflow()
+async def returns_once(ctx: WorkflowExecutionContext) -> str:
+    return "one-shot result"
+
+
+@composition.workflow(agent_task_schema={"type": "object"})
+async def requires_setup(ctx: WorkflowExecutionContext, setup: str) -> str:
+    return setup
+
+
+@composition.workflow()
+async def run_mismatched(
+    ctx: WorkflowExecutionContext, input: dict[str, pydantic.JsonValue]
+) -> pydantic.JsonValue:
+    reference = "builtin:worker"
+    tool = await tools.subagent_tool([reference])
+    result = await tools.invoke_tool(
+        tool,
+        connect.ToolCallBlock(
+            id="run",
+            name="run_agent",
+            arguments={"reference": reference, "input": input},
+        ),
+    )
+    return result.model_dump(mode="json")
+
+
+@composition.workflow()
+async def start_mismatched(
+    ctx: WorkflowExecutionContext,
+    reference: str,
+    input: dict[str, pydantic.JsonValue],
+) -> pydantic.JsonValue:
+    tool = await agent_tools.start_agent_tool(
+        agent_tools.StartAgentConfig(references=[reference])
+    )
+    receipt = await tools.invoke_tool(
+        tool,
+        connect.ToolCallBlock(
+            id="start",
+            name="start_agent",
+            arguments={"reference": reference, "input": input},
+        ),
+    )
+    recorded = receipt.model_dump(mode="json")
+    if receipt.is_error:
+        return [recorded]
+    return [recorded, await ctx.agent_operation("input")]
+
+
+@composition.workflow()
+async def contracted_followup(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
+    reference = "agent_turns:worker"
+    tool = await agent_tools.start_agent_tool(
+        agent_tools.StartAgentConfig(references=[reference])
+    )
+    started = await tool.execute_workflow(
+        ctx, {"reference": reference, "input": {"value": 2}}
+    )
+    block = started.content[0]
+    assert isinstance(block, connect.TextBlock)
+    agent_id = json.loads(block.text)["agent_id"]
+    first = await ctx.agent_operation("input")
+    await ctx.agent_operation("input", human={"channel": "test.answer"})
+    rejected = await tools.invoke_tool(
+        send_agent_tool(),
+        connect.ToolCallBlock(
+            id="send-invalid",
+            name="send_agent",
+            arguments={"agent_id": agent_id, "input": {"value": "3"}},
+        ),
+    )
+    await send_agent_tool().execute_workflow(
+        ctx, {"agent_id": agent_id, "input": {"value": 3}}
+    )
+    return [
+        tool.definition.description,
+        first,
+        rejected.model_dump(mode="json"),
+        await ctx.agent_operation("input"),
+    ]
 
 
 async def start(ctx, value, **kwargs):
