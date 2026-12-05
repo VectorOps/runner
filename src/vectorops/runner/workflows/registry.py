@@ -8,10 +8,19 @@ import pydantic
 
 from vectorops.runner.api.composition import WorkflowDefinition
 from vectorops.runner.workflows.agent import agent
+from vectorops.runner.workflows.coding_worker import coding_worker
+from vectorops.runner.workflows.coordinator import coordinator
 from vectorops.runner.workflows.helper import helper, worker
 
 WORKFLOWS: Final[Mapping[str, WorkflowDefinition[..., pydantic.JsonValue]]] = (
-    MappingProxyType({"agent": agent, "helper": helper})
+    MappingProxyType(
+        {
+            "agent": agent,
+            "coding_worker": coding_worker,
+            "coordinator": coordinator,
+            "helper": helper,
+        }
+    )
 )
 
 

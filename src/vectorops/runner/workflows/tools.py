@@ -1,6 +1,7 @@
 """Default named collections for standard workflows and compatibility helpers."""
 
 from vectorops.runner.api import tools
+import vectorops.runner.api.builtin_tools.agents as agent_tools_api
 from vectorops.runner.api.tools import list_files_tool as list_files_tool
 
 
@@ -62,4 +63,16 @@ def agent_tools() -> list[tools.ToolBinding]:
         tools.list_processes_tool(),
         tools.apply_patch_tool(),
         tools.update_plan_tool(),
+    ]
+
+
+async def persistent_delegation_tools(reference: str) -> list[tools.ToolBinding]:
+    """Expose only the lifecycle tools, with a single allowed worker definition."""
+    return [
+        await agent_tools_api.start_agent_tool(
+            agent_tools_api.StartAgentConfig(references=[reference])
+        ),
+        agent_tools_api.send_agent_tool(),
+        agent_tools_api.list_agents_tool(),
+        agent_tools_api.stop_agent_tool(),
     ]

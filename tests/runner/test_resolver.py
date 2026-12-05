@@ -195,8 +195,11 @@ async def test_builtin_catalog_merged_before_pagination(tmp_path: Path) -> None:
     ]
     assert second.next_after == "builtin:agent"
     last = await resolver.discover(after=second.next_after, limit=1)
-    assert [item.reference for item in last.workflows] == ["builtin:helper"]
-    assert last.next_after is None
+    assert [item.reference for item in last.workflows] == ["builtin:coordinator"]
+    assert last.next_after == "builtin:coordinator"
+    remaining = await resolver.discover(after=last.next_after)
+    assert [item.reference for item in remaining.workflows] == ["builtin:helper"]
+    assert remaining.next_after is None
     assert not (await resolver.discover(after="builtin:helper")).workflows
 
 
@@ -246,9 +249,12 @@ async def test_hidden_builtin_remains_resolvable(tmp_path: Path) -> None:
         ("math missing", []),
         ("unmatched", []),
         ("BUILTIN:AGE", ["builtin:agent"]),
-        ("CODING", ["builtin:agent"]),
-        ("", ["math:double", "builtin:agent", "builtin:helper"]),
-        ("   ", ["math:double", "builtin:agent", "builtin:helper"]),
+        ("CODING", ["builtin:agent", "builtin:coordinator"]),
+        ("", ["math:double", "builtin:agent", "builtin:coordinator", "builtin:helper"]),
+        (
+            "   ",
+            ["math:double", "builtin:agent", "builtin:coordinator", "builtin:helper"],
+        ),
     ],
 )
 async def test_catalog_search(
@@ -310,9 +316,14 @@ async def test_catalog_unavailable_cursor(tmp_path: Path) -> None:
 
 
 async def test_builtin_catalog_without_local_directory(tmp_path: Path) -> None:
-    catalog = await WorkflowResolver(tmp_path / "absent").discover()
+    resolver = WorkflowResolver(tmp_path / "absent")
+    catalog = await resolver.discover()
     assert [item.reference for item in catalog.workflows] == [
         "builtin:agent",
+        "builtin:coordinator",
         "builtin:helper",
     ]
     assert catalog.errors == []
+    assert not (await resolver.discover(query="coding_worker")).workflows
+    worker = await resolver.describe("builtin:coding_worker")
+    assert worker.agent_task_schema is not None

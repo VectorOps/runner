@@ -13,7 +13,7 @@ from tests.api.test_llm import FakeProvider, answer
 from tests.control.test_client_commands import pending, settled
 from tests.fixtures import sources
 from tests.fixtures.user_input import reply
-from vectorops.runner import global_config, skills
+from vectorops.runner import global_config, presentation, skills
 from vectorops.runner.api import tools
 from vectorops.runner.api.llm import provider
 from vectorops.runner.control import client, protocol
@@ -177,6 +177,144 @@ async def test_persistent_worker_wakes_idle_builtin_agent(tmp_path: Path) -> Non
             while len(parent.requests) < 4:
                 await asyncio.sleep(0.01)
             assert "Continue the original chat." in str(parent.requests[3].messages)
+
+
+async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None:
+    configure(tmp_path, tmp_path)
+    (tmp_path / "AGENTS.md").write_text("Keep the example change small.")
+    coordinator = FakeProvider(
+        [
+            call(
+                "start_agent",
+                {
+                    "reference": "builtin:coding_worker",
+                    "input": {"task": "Add evidence.txt."},
+                },
+            ),
+            answer("Work is pending."),
+            answer("The worker added evidence.txt."),
+        ]
+    )
+    coder = FakeProvider(
+        [
+            call(
+                "start_agent",
+                {
+                    "reference": "builtin:worker",
+                    "input": {"task": "Check the expected text."},
+                },
+            ),
+            answer("Waiting for the helper."),
+            call(
+                "apply_patch",
+                {
+                    "text": "*** Begin Patch\n*** Add File: evidence.txt\n+verified\n*** End Patch"
+                },
+            ),
+            answer("Added evidence.txt with the verified text."),
+            answer("I remember the earlier edit."),
+        ]
+    )
+    helper = FakeProvider([answer("Use the word verified.")])
+    helper.release = asyncio.Event()
+    with patch.object(
+        provider, "ConnectProvider", side_effect=[coordinator, coder, helper]
+    ) as factory:
+        async with client.embedded(tmp_path) as connection, asyncio.timeout(10):
+            accepted = await connection.start(
+                protocol.Start(reference="builtin:coordinator", idempotency_key="start")
+            )
+            request = await pending(connection, accepted.execution_id)
+            await reply(connection, request, "Add a verified example.")
+            await helper.started.wait()
+            while coder.closed < 2 or coordinator.closed < 2:
+                await asyncio.sleep(0.01)
+            assert not (tmp_path / "evidence.txt").exists()
+            assert len(coordinator.requests) == 2
+
+            helper.release.set()
+            while coordinator.closed < 3:
+                await asyncio.sleep(0.01)
+            assert (tmp_path / "evidence.txt").read_text() == "verified\n"
+            assert "Use the word verified." in str(coder.requests[2].messages)
+            assert "Added evidence.txt with the verified text." in str(
+                coordinator.requests[2].messages
+            )
+
+            lifecycle = {"start_agent", "send_agent", "list_agents", "stop_agent"}
+            root_tools = {tool.name: tool for tool in coordinator.requests[0].tools}
+            coder_tools = {tool.name: tool for tool in coder.requests[0].tools}
+            assert set(root_tools) == lifecycle
+            assert lifecycle | {"apply_patch", "read_file", "exec"} <= set(coder_tools)
+            assert "run_agent" not in coder_tools
+            assert "builtin:coding_worker" in str(root_tools["start_agent"])
+            assert "builtin:worker" not in str(root_tools["start_agent"])
+            assert "builtin:worker" in str(coder_tools["start_agent"])
+            assert "builtin:coding_worker" not in str(coder_tools["start_agent"])
+            assert {tool.name for tool in helper.requests[0].tools} == {
+                "read_file",
+                "list_files",
+                "exec",
+                "poll_process",
+            }
+            assert "Do not inspect the repository" in str(
+                coordinator.requests[0].system_prompt
+            )
+            assert "Keep the example change small." in str(
+                coder.requests[0].system_prompt
+            )
+            assert "Persistent worker role" in str(coder.requests[0].system_prompt)
+            assert [
+                coordinator.settings[0].model,
+                coder.settings[0].model,
+                helper.settings[0].model,
+            ] == ["strong", "medium", "weak"]
+
+            start = next(
+                message
+                for message in coordinator.requests[1].messages
+                if isinstance(message, connect.ToolResultMessage)
+                and message.tool_name == "start_agent"
+            )
+            started = start.content[0]
+            assert isinstance(started, connect.TextBlock)
+            agent_id = json.loads(started.text)["agent_id"]
+            summary = await connection.execution_summary(accepted.execution_id)
+            assert summary.root_workflow_id is not None
+            root = await connection.workflow_state(
+                accepted.execution_id, summary.root_workflow_id
+            )
+            worker = await connection.workflow_state(accepted.execution_id, agent_id)
+            display = presentation.resolve_display(
+                worker, ancestors=[root.presentation]
+            )
+            assert display.hidden
+            assert not display.shows("message")
+            assert not display.shows("tool")
+            assert display.shows("status") and display.shows("action")
+            assert presentation.resolve_display(root).shows("message")
+            coordinator.responses.extend(
+                [
+                    call(
+                        "send_agent",
+                        {
+                            "agent_id": agent_id,
+                            "input": {"task": "Recall the previous change."},
+                        },
+                    ),
+                    answer("Follow-up is pending."),
+                    answer("The worker confirmed it remembers the edit."),
+                ]
+            )
+            followup = await pending(connection, accepted.execution_id)
+            await reply(connection, followup, "Ask the same worker to recall the edit.")
+            while len(coder.requests) < 5:
+                await asyncio.sleep(0.01)
+            assert "Added evidence.txt with the verified text." in str(
+                coder.requests[4].messages
+            )
+            assert "Recall the previous change." in str(coder.requests[4].messages)
+            assert factory.call_count == 3
 
 
 async def test_parent_delegates_then_patches_and_resumes(tmp_path: Path) -> None:

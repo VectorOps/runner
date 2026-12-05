@@ -59,9 +59,7 @@ async def agent(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
     )
 
     async def agent_events() -> list[connect.UserMessage]:
-        events = await ctx.agent_operation("drain")
-        assert isinstance(events, list)
-        return [_agent_message(event) for event in events]
+        return await drain_agent_messages(ctx)
 
     conversation = llm.LLM(
         "agent",
@@ -77,29 +75,40 @@ async def agent(ctx: WorkflowExecutionContext) -> pydantic.JsonValue:
             if ctx.version >= 6
             else chat_input.LEGACY_IMAGE_BYTES
         )
-        if persistent:
-            human = user_input.input_spec(
-                chat_input.UserMessageRequest(prompt="Your message?"),
-                max_image_bytes=size,
-            )
-            choice = await ctx.agent_operation(
-                "input", human=human.model_dump(mode="json")
-            )
-            assert isinstance(choice, dict)
-            message = (
-                _agent_message(choice["event"])
-                if choice["kind"] == "agent"
-                else chat_input.LargeUserMessageInput.model_validate(
-                    choice["message"]
-                ).to_message()
-            )
-        else:
-            message = await llm.request_user_message(max_image_bytes=size)
+        message = (
+            await next_chat_or_agent_message(ctx, max_image_bytes=size)
+            if persistent
+            else await llm.request_user_message(max_image_bytes=size)
+        )
         conversation.add_message(message)
         await conversation.run(tools=bindings, tool_set=selected)
 
 
-def _agent_message(event: pydantic.JsonValue) -> connect.UserMessage:
+async def next_chat_or_agent_message(
+    ctx: WorkflowExecutionContext, *, max_image_bytes: int = chat_input.MAX_IMAGE_BYTES
+) -> connect.UserMessage:
+    human = user_input.input_spec(
+        chat_input.UserMessageRequest(prompt="Your message?"),
+        max_image_bytes=max_image_bytes,
+    )
+    choice = await ctx.agent_operation("input", human=human.model_dump(mode="json"))
+    assert isinstance(choice, dict)
+    if choice["kind"] == "agent":
+        return agent_message(choice["event"])
+    return chat_input.LargeUserMessageInput.model_validate(
+        choice["message"]
+    ).to_message()
+
+
+async def drain_agent_messages(
+    ctx: WorkflowExecutionContext,
+) -> list[connect.UserMessage]:
+    events = await ctx.agent_operation("drain")
+    assert isinstance(events, list)
+    return [agent_message(event) for event in events]
+
+
+def agent_message(event: pydantic.JsonValue) -> connect.UserMessage:
     return connect.UserMessage(
         content=[
             connect.TextBlock(

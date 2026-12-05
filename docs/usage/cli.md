@@ -244,6 +244,19 @@ with `execution stop EXECUTION_ID`.
 The foreground `start builtin:agent` command does **not** provide a stdin chat
 interface. Use the daemon/client flow for conversations and tool approvals.
 
+For delegated coding, use the same chat flow with `builtin:coordinator`:
+
+```bash
+uv run vops-runner client --port 8765 execution start builtin:coordinator
+```
+
+The `strong` coordinator can only manage workers. It delegates coding and testing
+to a `medium` `builtin:coding_worker`, which can ask the existing weak
+`builtin:worker` for read-only research. Workers keep their conversation for
+follow-up tasks. The coordinator can react to results while waiting for chat.
+Configure suitable models for the three tiers and use normal tool approvals.
+No tool-collection changes are required for this workflow.
+
 `builtin:helper` accepts a task and returns a report without a conversational input
 loop:
 
