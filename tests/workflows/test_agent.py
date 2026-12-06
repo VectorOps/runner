@@ -267,10 +267,13 @@ async def test_coordinator_delegates_coding_and_research(tmp_path: Path) -> None
                 "exec",
                 "poll_process",
             }
-            assert "Do not inspect the repository" in str(
-                coordinator.requests[0].system_prompt
-            )
             coordinator_prompt = str(coordinator.requests[0].system_prompt)
+            assert "Own the decisions" in coordinator_prompt
+            assert "Delegate all substantive work" in coordinator_prompt
+            assert "acceptance criteria and the evidence" in coordinator_prompt
+            assert "an independent check" in coordinator_prompt
+            assert "Do not inspect the repository" in coordinator_prompt
+            assert "report the blocker rather than" in coordinator_prompt
             assert "prefer to keep it alive" in coordinator_prompt
             assert "subagents you start on your own" in coordinator_prompt
             assert "Idle subagents make no model calls" in coordinator_prompt
