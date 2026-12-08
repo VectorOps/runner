@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from contextlib import nullcontext
-from typing import Optional, TYPE_CHECKING
+from typing import Literal, Optional, TYPE_CHECKING
 
 import pydantic
 
 from vectorops.runner import input_schema, models
+from vectorops.runner.runner import agent_roster
 from vectorops.runner.runner import context, handlers, mailbox
 from vectorops.runner.runner.errors import ReplayMismatchError
 
@@ -39,11 +41,16 @@ class Agent:
     turn_id: Optional[str] = None
     terminal: Optional[models.WorkflowStep] = None
     error: Optional[Exception] = None
+    roster_description: Optional[str] = None
 
 
 class AgentTurns:
-    def __init__(self) -> None:
+    def __init__(
+        self, publish: Optional[Callable[[tuple[agent_roster.Entry, ...]], None]] = None
+    ) -> None:
         self.agents: dict[str, Agent] = {}
+        self._publish = publish
+        self._children: dict[str, agent_roster.Entry] = {}
         self.received: dict[str, str] = {}
         self.replies: dict[str, str] = {}
         self.selected: set[str] = set()
@@ -57,6 +64,48 @@ class AgentTurns:
     def notify(self) -> None:
         old, self.changed = self.changed, asyncio.Event()
         old.set()
+        self.publish_roster()
+
+    def start_child(
+        self, parent: str, workflow: models.Workflow, description: Optional[str]
+    ) -> None:
+        if self._publish is not None:
+            self._children[workflow.id] = agent_roster.Entry(
+                workflow_id=workflow.id,
+                parent_workflow_id=parent,
+                reference=workflow.definition_ref,
+                name=workflow.name,
+                description=description or workflow.description,
+                status="running",
+            )
+            self.publish_roster()
+
+    def finish_child(self, workflow_id: str) -> None:
+        if self._children.pop(workflow_id, None) is not None:
+            self.publish_roster()
+
+    def publish_roster(self) -> None:
+        if self._publish is None:
+            return
+        entries = list(self._children.values())
+        for agent in self.agents.values():
+            if (
+                not agent.parent_live.is_set()
+                or agent.error is not None
+                or agent.terminal is not None
+            ):
+                continue
+            entries.append(
+                agent_roster.Entry(
+                    workflow_id=agent.config.id,
+                    parent_workflow_id=agent.parent_id,
+                    reference=agent.config.definition_ref,
+                    name=agent.config.name,
+                    description=agent.roster_description or agent.label,
+                    status=self._active_status(agent),
+                )
+            )
+        self._publish(tuple(entries))
 
     def owned(self, parent: str, identifier: str) -> Agent:
         agent = self.agents.get(identifier)
@@ -114,6 +163,9 @@ class AgentTurns:
         """Describe worker execution independently of pending result delivery."""
         if agent.terminal is not None:
             return agent.terminal.outcome.kind
+        return self._active_status(agent)
+
+    def _active_status(self, agent: Agent) -> Literal["waiting", "queued", "running"]:
         turn = agent.turn_id
         if turn is None or turn in self.replies:
             return "waiting"

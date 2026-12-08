@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from functools import partial
@@ -25,6 +25,8 @@ from vectorops.runner.worktrees.runtime import ExecutionTargets
 from vectorops.runner.worktrees import models as worktree_models
 from vectorops.runner.mcp.runtime import MCPRuntime
 from vectorops.runner.mcp.pool import SharedPool
+from vectorops.runner.runner import agent_roster
+from vectorops.runner.runner.agent_turns import AgentTurns
 from vectorops.runner.runner.cached_history import CachedHistory
 from vectorops.runner.runner.checkpoint import ExecutionCheckpointer
 from vectorops.runner.runner.errors import ActivityError
@@ -70,6 +72,9 @@ class WorkflowRunner:
         change_sink: typing.Optional[events.ExecutionChangeSink] = None,
         publication_sink: typing.Optional[events.ExecutionPublicationSink] = None,
         tool_policy: typing.Optional[tool_policy.ToolPolicy] = None,
+        agent_roster_sink: typing.Optional[
+            Callable[[agent_roster.Updated], None]
+        ] = None,
     ) -> None:
         self.path = Path(path)
         self.workspace_directory = workspace_directory
@@ -78,6 +83,7 @@ class WorkflowRunner:
         self.event_sink = event_sink
         self.change_sink = change_sink
         self.publication_sink = publication_sink
+        self._agent_rosters = agent_roster.AgentRosters(agent_roster_sink)
         self._state_store = state_store
         self._diagnostic_log = diagnostic_log
         self.authentication = authentication or AuthenticationService(
@@ -954,35 +960,41 @@ class WorkflowRunner:
                 )
                 resources.register("targets", targets.close)
                 environment = await targets.open(target)
-            executor = WorkflowExecutor(
-                project,
-                history,
-                reporter,
-                execution_id,
-                self.event_sink,
-                mailbox_owner,
-                self.authentication,
-                environment=environment,
-                targets=targets,
-                target=target,
-                resources=resources,
-                mcp=mcp,
-                scheduler=self._scheduler,
-            )
-            if continue_from_step_id is None and execution_id is None:
-                configuration = await executor.configure(configuration)
-                configuration = configuration.model_copy(
-                    update={
-                        "presentation": configuration.presentation.with_overrides(
-                            presentation
-                        )
-                    }
+            with (
+                self._agent_rosters.track(execution_id)
+                if execution_id is not None
+                else nullcontext()
+            ) as publish_roster:
+                executor = WorkflowExecutor(
+                    project,
+                    history,
+                    reporter,
+                    execution_id,
+                    self.event_sink,
+                    mailbox_owner,
+                    self.authentication,
+                    environment=environment,
+                    targets=targets,
+                    target=target,
+                    resources=resources,
+                    mcp=mcp,
+                    scheduler=self._scheduler,
+                    turns=AgentTurns(publish_roster),
                 )
-            completion = await executor.execute(
-                configuration,
-                continue_from_step_id=continue_from_step_id,
-                child_heads=child_heads,
-            )
+                if continue_from_step_id is None and execution_id is None:
+                    configuration = await executor.configure(configuration)
+                    configuration = configuration.model_copy(
+                        update={
+                            "presentation": configuration.presentation.with_overrides(
+                                presentation
+                            )
+                        }
+                    )
+                completion = await executor.execute(
+                    configuration,
+                    continue_from_step_id=continue_from_step_id,
+                    child_heads=child_heads,
+                )
             if completion.outcome.kind == "failed":
                 raise ActivityError(completion.outcome.error)
             if completion.outcome.kind != "completed":
@@ -992,6 +1004,9 @@ class WorkflowRunner:
     async def project_state(self) -> state.RunnerState:
         project = await self.project()
         return await RunnerStateStore(project.data_path, project.database).load()
+
+    def agent_roster(self, execution_id: str) -> agent_roster.Snapshot:
+        return self._agent_rosters.snapshot(execution_id)
 
     async def _database(
         self, project: RunnerProject, execution_id: str

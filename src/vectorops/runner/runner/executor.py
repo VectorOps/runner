@@ -48,6 +48,7 @@ class WorkflowExecutor:
         scheduler: typing.Optional[Scheduler] = None,
         targets: typing.Optional[ExecutionTargets] = None,
         target: typing.Optional[LocalExecutionTarget] = None,
+        turns: typing.Optional[AgentTurns] = None,
     ) -> None:
         self.project = project
         self.history = history
@@ -63,7 +64,7 @@ class WorkflowExecutor:
         self.mcp = mcp
         self.scheduler = scheduler if scheduler is not None else Scheduler()
         self._configured: dict[str, WorkflowEntryPoint] = {}
-        self.turns = AgentTurns()
+        self.turns = turns if turns is not None else AgentTurns()
 
     async def configure(self, configuration: models.Workflow) -> models.Workflow:
         """Resolve decorator metadata before the immutable configuration is saved."""

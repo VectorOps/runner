@@ -44,10 +44,15 @@ class HandlerRuntime(typing.Protocol):
     async def update(self, step: models.WorkflowStep) -> None: ...
 
     def start_child(
-        self, workflow: models.Workflow
+        self, workflow: models.Workflow, description: typing.Optional[str] = None
     ) -> asyncio.Task[models.WorkflowStep]: ...
 
-    def start_agent(self, workflow: models.Workflow, spawn_id: str) -> None: ...
+    def start_agent(
+        self,
+        workflow: models.Workflow,
+        spawn_id: str,
+        description: typing.Optional[str],
+    ) -> None: ...
 
     async def cancel_child(
         self, workflow: models.Workflow, reason: typing.Optional[str]
@@ -313,9 +318,9 @@ class SpawnHandler:
                 models.StepCompleted(),
             )
             if not request.persistent_agent:
-                self.runtime.start_child(child)
+                self.runtime.start_child(child, request.description)
         if request.persistent_agent:
-            self.runtime.start_agent(child, step.id)
+            self.runtime.start_agent(child, step.id, require_spawn(step).description)
         return context.SpawnResponse(
             context.ChildWorkflowHandle(self.runtime.workflow.id, child.id, step.id)
         )

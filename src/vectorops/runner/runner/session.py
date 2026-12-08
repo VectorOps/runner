@@ -616,6 +616,7 @@ class ExecutionSession:
         if self.replaying or self.live.is_set():
             return
         self.live.set()
+        self.turns.publish_roster()
         for invocation in self.invocations.values():
             self._queue_delivery(invocation)
 
@@ -844,16 +845,27 @@ class ExecutionSession:
             update={"tool_policy_version": self.workflow.tool_policy_version}
         )
 
-    def start_agent(self, workflow: models.Workflow, spawn_id: str) -> None:
+    def start_agent(
+        self,
+        workflow: models.Workflow,
+        spawn_id: str,
+        description: typing.Optional[str],
+    ) -> None:
         spawn = self.turns.agents.get(workflow.id)
         if spawn is None:
             self.turns.agents[workflow.id] = agent_turns.Agent(
-                self.workflow.id, spawn_id, workflow, workflow.description, self.live
+                self.workflow.id,
+                spawn_id,
+                workflow,
+                workflow.description,
+                self.live,
+                roster_description=description,
             )
+            self.turns.publish_roster()
         self.start_child(workflow)
 
     def start_child(
-        self, workflow: models.Workflow
+        self, workflow: models.Workflow, description: typing.Optional[str] = None
     ) -> asyncio.Task[models.WorkflowStep]:
         child = self._children.setdefault(workflow.id, _Child())
         if child.intent is not None:
@@ -879,6 +891,8 @@ class ExecutionSession:
                                             self.turns.observe(step)
                                 agent.terminal = terminal
                             return terminal
+                    if agent is None:
+                        self.turns.start_child(self.workflow.id, workflow, description)
                     completion = await self.execute_child(
                         workflow,
                         continue_from_step_id=self.child_heads.get(workflow.id),
@@ -895,6 +909,8 @@ class ExecutionSession:
                     if agent is not None:
                         agent.ready.set()
                         self.turns.notify()
+                    else:
+                        self.turns.finish_child(workflow.id)
                     child_lifecycle.current.reset(token)
 
             child.task = asyncio.create_task(execute())

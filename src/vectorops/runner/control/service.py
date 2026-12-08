@@ -99,6 +99,7 @@ class RunnerService:
             mcp_pool=self.mcp_pool,
             project=project,
             publication_sink=self._published,
+            agent_roster_sink=lambda event: self._emit(event.model_dump(mode="json")),
         )
         self._updates = SnapshotPublisher(
             self._summary,
@@ -853,6 +854,9 @@ class RunnerService:
             return p.json_value(
                 await self.runner.execution_state(selected.execution_id)
             )
+        if method == "executions.agents":
+            selected = p.Execution.model_validate(params)
+            return p.json_value(self.runner.agent_roster(selected.execution_id))
         if method == "executions.list":
             listing = p.ExecutionList.model_validate(params)
             ids = await self.runner.execution_ids(

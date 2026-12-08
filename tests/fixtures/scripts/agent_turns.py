@@ -6,6 +6,7 @@ import pydantic
 
 from tests.fixtures import probe
 from vectorops.runner.api import composition, tools
+from vectorops.runner.api.mailbox import request_input
 import vectorops.runner.api.builtin_tools.agents as agent_tools
 from vectorops.runner.api.builtin_tools.agents import (
     list_agents_tool,
@@ -242,6 +243,16 @@ async def parked(ctx):
     event = await ctx.agent_operation("input", human=spec)
     answer = await ctx.agent_operation("input", human=spec)
     return [event, answer]
+
+
+@composition.workflow()
+async def live_roster(ctx: WorkflowExecutionContext) -> None:
+    child = await ctx.spawn_workflow(
+        "agent_turns:worker", persistent_agent=True, description="Review worker"
+    )
+    await request_input("close", "Close worker")
+    await stop_agent_tool().execute_workflow(ctx, {"agent_id": child.workflow_id})
+    await request_input("finish", "Finish workflow")
 
 
 @composition.workflow()
