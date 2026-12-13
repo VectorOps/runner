@@ -1,6 +1,7 @@
 """Bounded history windows and opaque, query-bound keyset cursors."""
 
 import base64
+import hashlib
 import typing
 
 import pydantic
@@ -26,6 +27,13 @@ class HistoryQuery(pydantic.BaseModel):
         if self.before_step_id is None:
             excluded.add("before_step_id")
         return self.model_dump_json(exclude=excluded)
+
+
+class SpawnQuery(HistoryQuery):
+    spawn_child_ids: list[str] = pydantic.Field(min_length=1, max_length=100)
+
+    def scope(self) -> str:
+        return "spawns:" + hashlib.sha256(super().scope().encode()).hexdigest()
 
 
 class HistoryItem(pydantic.BaseModel):

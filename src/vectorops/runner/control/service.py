@@ -868,8 +868,12 @@ class RunnerService:
                     ids[listing.limit - 1] if len(ids) > listing.limit else None
                 ),
             }
-        if method == "history.query":
-            query = history_query.HistoryQuery.model_validate(params)
+        if method in ("history.query", "history.spawns"):
+            query = (
+                history_query.SpawnQuery
+                if method == "history.spawns"
+                else history_query.HistoryQuery
+            ).model_validate(params)
             return p.json_value(
                 await self.runner.query_history(query, page_fits=p.response_fits)
             )

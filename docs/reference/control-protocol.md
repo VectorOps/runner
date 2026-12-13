@@ -113,6 +113,7 @@ Error codes include `invalid_argument`, `not_found`, `runner_busy`, `execution_c
 | `executions.resume` | `execution_id`, `idempotency_key` | Execution ID and `starting` status |
 | `executions.stop` | `execution_id` | Active execution with `stopping` status |
 | `history.query` | History query below | Ordered history items and `next_cursor` |
+| `history.spawns` | History query with required `spawn_child_ids` | Matching spawn steps and `next_cursor` |
 | `events.subscribe` | Optional `execution_id`, optional `kinds` list | `subscription_id` |
 | `events.unsubscribe` | `subscription_id` | Null |
 | `logs.list` | None | Retained log filenames/sizes and dropped/write-error counters |
@@ -408,6 +409,13 @@ For a frontend retaining a moving window, use its oldest retained step ID as an 
 This returns up to 200 matching records immediately before step `12345`, oldest-to-newest, without including that step. Ordering uses insertion position, not the step ID's value. Unlike `head_step_id`, this does not restrict records to the anchor's predecessor branch. Other filters still apply; the anchor must exist in the execution but need not match those filters. An unknown anchor returns `not_found`.
 
 To load another older page, either use `next_cursor` with the same anchor and filters, or start a new query without a cursor using the new oldest retained step as `before_step_id`. Do not reuse a cursor after changing the anchor. With `selection="head"`, the anchor still bounds the selection, but pages start with the earliest matching records rather than those nearest the anchor.
+
+Use `history.spawns` to find where known children were launched without fetching
+unrelated steps. It accepts the same fields and requires `spawn_child_ids`, a
+list of 1 to 100 child workflow IDs. For example, pass
+`{"execution_id":"exec-1","spawn_child_ids":["worker-1"]}`.
+Results can include spawns from discarded branches. When you know the parent's
+selected head, pass it as `head_step_id` to restrict results to that branch.
 
 ## Workflow-scoped tool approval
 

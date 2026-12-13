@@ -3,6 +3,7 @@ import secrets
 from typing import Literal
 
 import pytest
+from pydantic import JsonValue
 
 from vectorops.runner import models
 from vectorops.runner.control import client, protocol as p, transport
@@ -103,6 +104,56 @@ async def test_single_oversized_history_step_reports_error_without_disconnect(
             await connection.history(h.HistoryQuery(execution_id="exec"))
         assert error.value.code == "frame_too_large"
         assert (await connection.execution("exec")).id == "exec"
+
+
+async def test_spawn_lookup_filters_records_and_binds_the_cursor(
+    tmp_path: Path,
+) -> None:
+    database = await seed(tmp_path)
+    children = [f"{i:032x}" for i in range(100)]
+    for index, child in enumerate([*children[:2], "unrelated"]):
+        await database.save_workflow(
+            models.Workflow(id=child, definition_ref="job:child")
+        )
+        await database.append_step(
+            step(index, "").model_copy(
+                update={
+                    "operation": models.WorkflowSpawnOperation(child_workflow_id=child)
+                }
+            )
+        )
+    await database.append_step(step(3, "ordinary history"))
+    async with client.embedded(tmp_path) as connection:
+        params: dict[str, JsonValue] = {
+            "execution_id": "exec",
+            "spawn_child_ids": [*children],
+            "limit": 1,
+        }
+        page = h.HistoryPage.model_validate(
+            await connection.request("history.spawns", params)
+        )
+        assert [item.step.id for item in page.items] == ["s1"]
+        assert page.next_cursor is not None and len(page.next_cursor) < 4096
+        older = h.HistoryPage.model_validate(
+            await connection.request(
+                "history.spawns", {**params, "cursor": page.next_cursor}
+            )
+        )
+        assert [item.step.id for item in older.items] == ["s0"]
+        assert older.next_cursor is None
+        selected = h.HistoryPage.model_validate(
+            await connection.request("history.spawns", {**params, "head_step_id": "s0"})
+        )
+        assert [item.step.id for item in selected.items] == ["s0"]
+        invalid_requests: list[dict[str, JsonValue]] = [
+            {"execution_id": "exec"},
+            {**params, "spawn_child_ids": []},
+            {**params, "spawn_child_ids": ["unrelated"], "cursor": page.next_cursor},
+        ]
+        for invalid in invalid_requests:
+            with pytest.raises(p.RemoteError) as error:
+                await connection.request("history.spawns", invalid)
+            assert error.value.code == "invalid_argument"
 
 
 def test_response_budget_includes_escaped_content_and_request_id(

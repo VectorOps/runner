@@ -1111,6 +1111,15 @@ class SQLiteHistory:
                     statement = statement.where(
                         STEPS.id.isin(sql.json_values(query.step_ids))
                     )
+                if isinstance(query, queries.SpawnQuery):
+                    statement = statement.where(
+                        sql.json_extract(STEPS.payload, "$.operation.kind")
+                        == "workflow.spawn"
+                    ).where(
+                        sql.json_extract(
+                            STEPS.payload, "$.operation.child_workflow_id"
+                        ).isin(sql.json_values(query.spawn_child_ids))
+                    )
                 if query.head_step_id is not None:
                     self._step(connection, query.head_step_id)
                     path = sql.Table("path")
