@@ -152,6 +152,7 @@ its narrowly scoped effects.
 | `timeout_seconds` | `5` | Positive finite total assessment deadline, including authentication |
 | `max_output_tokens` | `256` | Positive output-token limit for the assessment, overriding the LLM profile limit |
 | `prompt` | Built-in conservative policy | Replacement safety instructions |
+| `record_reply` | `false` | Save bounded reviewer reply text in tool step history for debugging |
 
 The reviewer inherits the selected profile's reasoning settings. Reasoning can
 use part of the output budget on providers that count it toward the limit. If
@@ -204,9 +205,8 @@ failure and diagnostic codes. `explicit_unsafe` indicates a model block and
 `wrong_token` or `invalid_text` indicates a response that did not follow the protocol,
 and `length_limited` or `timeout` indicates a budget issue. A `model_error` without a
 diagnostic can come from configuration, authentication, or the provider. Older
-assessments may not have a diagnostic. No token, prompt, raw model response,
-reasoning, or exception text is stored in the assessment. An approval
-is call-scoped and never creates a workflow or workspace grant. Recovery reuses the
+assessments may not have a diagnostic. An approval is call-scoped and never
+creates a workflow or workspace grant. Recovery reuses the
 recorded assessment, including after the feature is disabled or its prompt changes;
 completed replay makes no assessment request. An interrupted request whose result
 was not persisted can run again and incur another provider charge. Settings changes
@@ -214,6 +214,23 @@ affect fresh assessments, not recorded decisions. New records bind the review to
 the call and target; an interrupted model-approved call must still match when it
 resumes. Older workflows with binding-local approval can use a recorded human
 approval, but cannot start an unapproved tool while safety is enabled.
+
+## Inspect reviewer replies
+
+To diagnose invalid verdicts, add `record_reply = true` to the existing
+`[components.tools.safety]` section in the project config. With review enabled,
+fresh tool steps in either mode expose `safety_assessment.reviewer_reply` in
+history and step events. `text_blocks` preserves the returned text blocks,
+including their spacing and order. `truncated` marks a preview cut at 16 blocks
+or 4,096 characters. The runner validates the full reply as before.
+
+This setting is off by default. Replies are untrusted and may echo tool data or
+include the one-time token, so enable it only in workspaces where that text can
+be retained and shared with history readers. The recording does not include the
+request, reasoning blocks, tool-call payloads, or exception text. If no response
+reached the runner, there is no reply to record. Disabling capture stops new
+recordings; it does not remove existing replies or recover previously discarded
+ones.
 
 ## Answer a request
 

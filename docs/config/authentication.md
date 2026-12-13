@@ -103,12 +103,16 @@ Omitting `profile` in credential import/provisioning selects the active profile.
 An explicit name targets that profile and registers it if new; a deleted profile
 must first be added again. Responses and listings never include credential values.
 
-Omitting `credential_profile` in LLM settings selects the active profile when a
-live provider request starts. An explicit `default` or named reference stays
-pinned. Switching does not retarget an in-flight transport, refresh, or explicit login;
+Omitting `credential_profile` in LLM settings uses the active profile. If that
+profile has no credential for the selected provider, the request uses that
+provider's credential in `default`, if present. This also applies to LLM tool
+review. An explicit `default` or named reference stays pinned and never falls
+back. An existing but unusable credential does not trigger fallback.
+
+Switching does not retarget an in-flight transport, refresh, or explicit login;
 subsequent requests use the new selection. Completed activities still replay
-without credential access. Interrupted unpinned activities use the current active
-profile when restarted. MCP's explicit credential references and resource-bound
+without credential access. Interrupted unpinned activities resolve credentials
+again when restarted. MCP's explicit credential references and resource-bound
 OAuth selections do not follow the active LLM profile automatically.
 
 Set a non-secret pinned profile reference in LLM configuration:

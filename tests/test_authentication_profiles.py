@@ -51,8 +51,12 @@ async def test_active_selection_explicit_override_and_inflight_pinning(
     original = await auth.transport("openai/model")
     await auth.profiles.add("work")
     await auth.profiles.switch("work")
+    fallback = await auth.transport("openai/model")
+    assert fallback.profile.profile == "default"
     with pytest.raises(m.AuthenticationError, match="not configured"):
-        await auth.transport("openai/model")
+        await auth.transport("openai/model", "work")
+    with pytest.raises(m.AuthenticationError, match="not configured"):
+        await auth.transport("anthropic/model")
     await auth.provision(
         m.Credential(provider="openai", kind="api_key", secret="work-key")
     )
@@ -60,10 +64,30 @@ async def test_active_selection_explicit_override_and_inflight_pinning(
     assert selected.profile.profile == "work"
     assert (await selected.resolve()).headers == {"Authorization": "Bearer work-key"}
     assert (await original.resolve()).headers == {"Authorization": "Bearer default-key"}
+    assert (await fallback.resolve()).headers == {"Authorization": "Bearer default-key"}
     explicit = await auth.transport("openai/model", "default")
     assert explicit.profile.profile == "default"
     restarted = await service(tmp_path).transport("openai/model")
     assert restarted.value.secret == "work-key"
+
+
+async def test_expired_active_credential_does_not_fall_back(tmp_path: Path) -> None:
+    auth = service(tmp_path)
+    await auth.provision(
+        m.Credential(provider="openai", kind="api_key", secret="default-key")
+    )
+    await auth.provision(
+        m.Credential(
+            provider="openai",
+            profile="work",
+            kind="api_key",
+            secret="expired-key",
+            expires_at=0,
+        )
+    )
+    await auth.profiles.switch("work")
+    with pytest.raises(m.AuthenticationError, match="expired"):
+        await auth.transport("openai/model")
 
 
 async def test_deletion_removes_all_provider_credentials_and_readd_is_empty(

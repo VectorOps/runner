@@ -6,10 +6,11 @@ from unittest.mock import AsyncMock, patch
 import connect
 import pytest
 
-from vectorops.runner.api.llm.models import LLMResponseError
+from vectorops.runner import global_config
 from vectorops.runner.api.llm.configuration import ConfigurationError
+from vectorops.runner.authentication import models as auth_models
 from vectorops.runner.authentication.service import AuthenticationService
-from vectorops.runner.runner.llm import RunnerLLM
+from vectorops.runner.runner.llm import RunnerLLM, RunnerLLMResponseError
 from vectorops.runner.runner.project import RunnerProject
 
 
@@ -82,6 +83,36 @@ async def test_runner_llm_defaults_to_weak_and_uses_live_configuration(
     assert client.calls[1][0] == "updated"
 
 
+async def test_runner_llm_custom_profile_uses_default_credential_when_active_is_empty(
+    tmp_path: Path,
+) -> None:
+    project = await RunnerProject.open(tmp_path)
+    await project.configuration.set(
+        "llm", {"profiles": {"reviewer": {"model": "openai/review-model"}}}
+    )
+    auth = AuthenticationService(global_config.GlobalConfiguration(tmp_path / "auth"))
+    await auth.provision(
+        auth_models.Credential(provider="openai", kind="api_key", secret="default-key")
+    )
+    await auth.profiles.add("work")
+    await auth.profiles.switch("work")
+    client = RunnerClient(
+        connect.AssistantMessage(
+            content=[connect.TextBlock(text="review")], finish_reason="stop"
+        )
+    )
+    helper = RunnerLLM(project.configuration, auth, client_factory=lambda: client)
+
+    await helper.generate(connect.UserMessage(content="review"), profile="reviewer")
+
+    model, _, options = client.calls[0]
+    assert model == "openai/review-model"
+    assert options is not None and options.auth is not None
+    assert (await options.auth.resolve()).headers == {
+        "Authorization": "Bearer default-key"
+    }
+
+
 @pytest.mark.parametrize("finish_reason", ["length", "tool_call", "unknown"])
 async def test_runner_llm_rejects_unsuccessful_responses(
     tmp_path: Path, finish_reason: str
@@ -101,10 +132,11 @@ async def test_runner_llm_rejects_unsuccessful_responses(
         authentication,
         client_factory=lambda: RunnerClient(response),
     )
-    with pytest.raises(LLMResponseError):
+    with pytest.raises(RunnerLLMResponseError) as error:
         await helper.generate(
             connect.UserMessage(content=[connect.TextBlock(text="Hello")])
         )
+    assert error.value.response == response
 
 
 async def test_runner_llm_configuration_error_has_file_and_profile(

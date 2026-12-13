@@ -11,7 +11,7 @@ from uuid import uuid4
 from connect.credentials import helpers
 import pydantic
 
-from vectorops.runner import global_config
+from vectorops.runner import global_config, model_reference
 from vectorops.runner.authentication import models as m, oauth
 from vectorops.runner.authentication import mcp_oauth
 from vectorops.runner.authentication import mcp, mcp_settings
@@ -265,16 +265,24 @@ class AuthenticationService:
         interactive: bool = False,
     ) -> m.Credential:
         """Load or refresh configured credentials; never create interactive login requests."""
+        value = await self._acquire_configured(profile, rejected=rejected)
+        if value is not None:
+            return value
+        if profile.provider in self.adapters:
+            raise m.LoginRequired(
+                "OAuth credentials are not configured; log in before starting the workflow"
+            )
+        raise m.AuthenticationError(
+            "provider API key is not configured; provision it before starting the workflow"
+        )
+
+    async def _acquire_configured(
+        self, profile: m.Profile, *, rejected: Optional[str] = None
+    ) -> Optional[m.Credential]:
         async with self.store.locked(profile):
             value = await self.store.load(profile)
             if value is None:
-                if profile.provider in self.adapters:
-                    raise m.LoginRequired(
-                        "OAuth credentials are not configured; log in before starting the workflow"
-                    )
-                raise m.AuthenticationError(
-                    "provider API key is not configured; provision it before starting the workflow"
-                )
+                return None
             if value.kind == "api_key":
                 if rejected == value.secret:
                     raise m.AuthenticationError("provider rejected API key")
@@ -314,5 +322,19 @@ class AuthenticationService:
         profile: Optional[str] = None,
         execution_id: Optional[str] = None,
     ) -> "ProviderAuth":
-        selected = await self.profiles.resolve(profile)
-        return await provider_auth.transport(self, model, selected, execution_id)
+        """Pin a provider credential, falling back only when an unpinned credential is absent."""
+        selected_profile = await self.profiles.resolve(profile)
+        try:
+            provider = model_reference.provider(model)
+        except ValueError as exc:
+            raise m.AuthenticationError(str(exc)) from None
+        if provider is None:
+            raise m.AuthenticationError("set model to <provider>/<model>")
+        selected = m.Profile(provider=provider, profile=selected_profile)
+        if profile is None and selected.profile != "default":
+            value = await self._acquire_configured(selected)
+            if value is not None:
+                return ProviderAuth(self, selected, execution_id, value)
+            selected = m.Profile(provider=provider, profile="default")
+        value = await self.acquire(selected, execution_id)
+        return ProviderAuth(self, selected, execution_id, value)

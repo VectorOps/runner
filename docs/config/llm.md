@@ -55,8 +55,9 @@ settings when omitted. Custom names must be configured. Profiles cannot select a
 parent profile or contain another profile catalog.
 
 `credential_profile` is different: it names an account in the credential store.
-When omitted, a live request uses the active credential profile. Pin it explicitly
-when switching the active account must not change subsequent requests.
+When omitted, a live request uses the active credential profile or falls back to
+`default` if the active profile has no credential for the selected provider.
+Pin it explicitly when requests must use a particular account without fallback.
 
 ## Precedence
 
@@ -99,7 +100,7 @@ Call it between generations, not during an in-flight mutation.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `model` | Required after merging | Qualified provider/model reference |
-| `credential_profile` | Active profile | Non-secret account selection |
+| `credential_profile` | Active profile, then `default` if missing | Non-secret account selection |
 | `temperature` | Unset | Number from 0 to 2 |
 | `max_output_tokens` | Unset | Positive generation output limit |
 | `reasoning` | Unset | Provider-supported reasoning settings |

@@ -1,11 +1,9 @@
-"""Provider selection and connect transport authentication integration."""
+"""Provider capabilities and connect transport authentication integration."""
 
 from collections.abc import Mapping
 from typing import Final, Optional
 
 import connect
-
-from vectorops.runner import model_reference
 
 from . import contracts, models, oauth
 
@@ -47,23 +45,6 @@ def available(
 
 def adapters() -> dict[str, oauth.OAuthAdapter]:
     return {"chatgpt": oauth.ChatGPT()}
-
-
-async def transport(
-    resolver: contracts.CredentialResolver,
-    model: str,
-    profile: str = "default",
-    execution_id: Optional[str] = None,
-) -> "ProviderAuth":
-    try:
-        name = model_reference.provider(model)
-    except ValueError as exc:
-        raise models.AuthenticationError(str(exc)) from None
-    if name is None:
-        raise models.AuthenticationError("set model to <provider>/<model>")
-    selected = models.Profile(provider=name, profile=profile)
-    value = await resolver.acquire(selected, execution_id)
-    return ProviderAuth(resolver, selected, execution_id, value)
 
 
 class ProviderAuth:

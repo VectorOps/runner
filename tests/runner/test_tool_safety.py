@@ -9,7 +9,7 @@ import pydantic
 import pytest
 
 from vectorops.runner import tool_policy, tool_safety
-from vectorops.runner.runner.llm import RunnerLLM
+from vectorops.runner.runner.llm import RunnerLLM, RunnerLLMResponseError
 from vectorops.runner.runner.project import RunnerProject
 
 
@@ -72,6 +72,7 @@ def response(text: str) -> connect.AssistantMessage:
         {"max_output_tokens": 0},
         {"max_output_tokens": "256"},
         {"max_output_tokens": True},
+        {"record_reply": "true"},
         {"prompt": ""},
         {"prompt": " \n "},
         {"unexpected": True},
@@ -85,6 +86,7 @@ def test_invalid_settings(values: dict[str, object]) -> None:
 def test_defaults_and_assessment_validation() -> None:
     settings = tool_safety.Settings()
     assert settings.enabled is False
+    assert settings.record_reply is False
     assert settings.profile == "weak"
     assert settings.timeout_seconds == 5
     assert settings.max_output_tokens == 256
@@ -92,6 +94,7 @@ def test_defaults_and_assessment_validation() -> None:
     saved = assessment()
     assert tool_safety.Assessment.model_validate_json(saved.model_dump_json()) == saved
     assert "diagnostic" not in saved.model_dump()
+    assert "reviewer_reply" not in saved.model_dump()
     for values in (
         {"approved": "true"},
         {"approved": True, "failure": "model_error"},
@@ -159,6 +162,71 @@ async def test_exact_token_protocol(
     assert result.profile == "weak"
     assert "SAFE_" not in result.model_dump_json()
     llm.generate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("record", [False, True])
+async def test_reviewer_reply_preserves_text_blocks_only(
+    tmp_path: Path, record: bool
+) -> None:
+    project = await RunnerProject.open(tmp_path)
+    await project.configuration.set(
+        "tools.safety", {"enabled": True, "record_reply": record}
+    )
+    model_reply = connect.AssistantMessage(
+        content=[
+            connect.ReasoningBlock(text="not recorded"),
+            connect.TextBlock(text="  Prose before verdict:\n"),
+            connect.TextBlock(text='"ASK"'),
+        ],
+        finish_reason="stop",
+    )
+    llm = Mock(spec=RunnerLLM)
+    llm.generate = AsyncMock(return_value=model_reply)
+    result = await tool_safety.SafetyAssessor(project.configuration, llm).assess(
+        call({}), definition()
+    )
+    assert result is not None and not result.approved
+    assert result.diagnostic == "invalid_text"
+    if record:
+        assert result.model_dump(mode="json")["reviewer_reply"] == {
+            "text_blocks": ["  Prose before verdict:\n", '"ASK"'],
+            "truncated": False,
+        }
+    else:
+        assert "reviewer_reply" not in result.model_dump()
+    assert "not recorded" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected"),
+    [(["é" * 4095, "ab"], ["é" * 4095, "a"]), ([""] * 20, [""] * 16)],
+)
+def test_reviewer_reply_has_bounded_text(texts: list[str], expected: list[str]) -> None:
+    model_reply = connect.AssistantMessage(
+        content=[connect.TextBlock(text=text) for text in texts], finish_reason="stop"
+    )
+    saved = tool_safety.ReviewerReply.capture(model_reply)
+    assert saved.truncated and saved.text_blocks == tuple(expected)
+    with pytest.raises(pydantic.ValidationError):
+        tool_safety.ReviewerReply.model_validate({"text_blocks": texts})
+
+
+async def test_length_limited_reply_is_recorded_as_a_failure(tmp_path: Path) -> None:
+    project = await RunnerProject.open(tmp_path)
+    await project.configuration.set(
+        "tools.safety", {"enabled": True, "record_reply": True}
+    )
+    llm = Mock(spec=RunnerLLM)
+    llm.generate = AsyncMock(
+        side_effect=RunnerLLMResponseError("length_limited", response("partial"))
+    )
+    result = await tool_safety.SafetyAssessor(project.configuration, llm).assess(
+        call({}), definition()
+    )
+    assert result is not None and not result.approved
+    assert result.failure == "model_error" and result.diagnostic == "length_limited"
+    assert result.reviewer_reply is not None
+    assert result.reviewer_reply.text_blocks == ("partial",)
 
 
 async def test_tokens_are_fresh_and_old_token_cannot_approve(tmp_path: Path) -> None:
@@ -276,7 +344,9 @@ async def test_model_failure_abstains_without_storing_exception(
     tmp_path: Path, error: Exception
 ) -> None:
     project = await RunnerProject.open(tmp_path)
-    await project.configuration.set("tools.safety.enabled", True)
+    await project.configuration.set(
+        "tools.safety", {"enabled": True, "record_reply": True}
+    )
     llm = Mock(spec=RunnerLLM)
     llm.generate = AsyncMock(side_effect=error)
     result = await tool_safety.SafetyAssessor(project.configuration, llm).assess(
@@ -285,6 +355,7 @@ async def test_model_failure_abstains_without_storing_exception(
     assert result is not None and result.failure == "model_error"
     assert not result.approved
     assert result.diagnostic == ("timeout" if isinstance(error, TimeoutError) else None)
+    assert result.reviewer_reply is None
     assert "private failure" not in result.model_dump_json()
 
 

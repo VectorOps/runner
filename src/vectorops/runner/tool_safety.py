@@ -41,6 +41,8 @@ _RULE_FIRST_PROMPT: typing.Final = (
     "low-risk effect. Approval does not change execution permissions."
 )
 _MAX_INPUT_BYTES: typing.Final = 16384
+_MAX_REPLY_CHARACTERS: typing.Final = 4096
+_MAX_REPLY_BLOCKS: typing.Final = 16
 _SENSITIVE_KEY: typing.Final = re.compile(
     r"password|passwd|secret|token|authorization|cookie|api.?key|credential|private.?key"
     r"|^(headers?|body|content|data|stdin|env|environment)$",
@@ -211,6 +213,7 @@ class Settings(pydantic.BaseModel):
     )
     max_output_tokens: int = pydantic.Field(default=256, gt=0, strict=True)
     prompt: str = pydantic.Field(default=DEFAULT_PROMPT, min_length=1)
+    record_reply: bool = pydantic.Field(default=False, strict=True)
     send_tool_arguments: bool = pydantic.Field(default=False, strict=True)
     include_tool_schema: bool = pydantic.Field(default=False, strict=True)
     delegate_tools: typing.Optional[
@@ -236,6 +239,39 @@ class Settings(pydantic.BaseModel):
         return value
 
 
+class ReviewerReply(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
+
+    text_blocks: tuple[str, ...] = pydantic.Field(max_length=_MAX_REPLY_BLOCKS)
+    truncated: bool = pydantic.Field(default=False, strict=True)
+
+    @pydantic.field_validator("text_blocks")
+    @classmethod
+    def validate_size(cls, blocks: tuple[str, ...]) -> tuple[str, ...]:
+        if sum(map(len, blocks)) > _MAX_REPLY_CHARACTERS:
+            raise ValueError("reviewer reply exceeds the recording limit")
+        return blocks
+
+    @classmethod
+    def capture(cls, response: connect.AssistantMessage) -> "ReviewerReply":
+        """Retain text as returned, without reasoning blocks or tool arguments."""
+        texts: list[str] = []
+        remaining = _MAX_REPLY_CHARACTERS
+        truncated = False
+        for block in response.content:
+            if block.type != "text":
+                continue
+            if len(texts) == _MAX_REPLY_BLOCKS or remaining == 0:
+                truncated = True
+                break
+            texts.append(block.text[:remaining])
+            remaining -= len(texts[-1])
+            if len(texts[-1]) < len(block.text):
+                truncated = True
+                break
+        return cls(text_blocks=tuple(texts), truncated=truncated)
+
+
 class Assessment(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(extra="forbid", frozen=True)
 
@@ -247,6 +283,9 @@ class Assessment(pydantic.BaseModel):
     failure: typing.Optional[AssessmentFailure] = None
     diagnostic: typing.Optional[AssessmentDiagnostic] = pydantic.Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    reviewer_reply: typing.Optional[ReviewerReply] = pydantic.Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
     )
     capability: typing.Optional[ReviewCapability] = pydantic.Field(
         default=None, exclude_if=lambda value: value is None
@@ -530,7 +569,9 @@ class SafetyAssessor:
         configuration_digest = _digest(
             json.dumps(
                 {
-                    "safety": settings.model_dump(mode="json"),
+                    "safety": settings.model_dump(
+                        mode="json", exclude={"record_reply"}
+                    ),
                     "llm": self._configuration.get("llm", {}),
                 },
                 sort_keys=True,
@@ -541,6 +582,7 @@ class SafetyAssessor:
         failure: typing.Optional[AssessmentFailure] = None
         diagnostic: typing.Optional[AssessmentDiagnostic] = None
         verdict: typing.Optional[ReviewVerdict] = None
+        response: typing.Optional[connect.AssistantMessage] = None
         token = ""
         delegated = False
         if rule_first:
@@ -624,6 +666,7 @@ class SafetyAssessor:
             except RunnerLLMResponseError as exc:
                 failure = "model_error"
                 diagnostic = exc.reason
+                response = exc.response
             except TimeoutError:
                 failure = "model_error"
                 diagnostic = "timeout"
@@ -640,6 +683,11 @@ class SafetyAssessor:
             input_digest=_assessment_digest(call, definition, review),
             failure=failure,
             diagnostic=diagnostic,
+            reviewer_reply=(
+                ReviewerReply.capture(response)
+                if settings.record_reply and response is not None
+                else None
+            ),
             capability=review.capability if review is not None else None,
             mode="rule_first" if rule_first else None,
             verdict=verdict,

@@ -16,8 +16,13 @@ ResponseFailure = typing.Literal[
 
 
 class RunnerLLMResponseError(models.LLMResponseError):
-    def __init__(self, reason: ResponseFailure) -> None:
+    def __init__(
+        self,
+        reason: ResponseFailure,
+        response: Optional[connect.AssistantMessage] = None,
+    ) -> None:
         self.reason = reason
+        self.response = response
         super().__init__(f"unsuccessful runner LLM response: {reason}")
 
 
@@ -67,9 +72,9 @@ class RunnerLLM:
         if response.finish_reason == "tool_call" or any(
             block.type == "tool_call" for block in response.content
         ):
-            raise RunnerLLMResponseError("unexpected_tool_call")
+            raise RunnerLLMResponseError("unexpected_tool_call", response)
         if response.finish_reason == "length":
-            raise RunnerLLMResponseError("length_limited")
+            raise RunnerLLMResponseError("length_limited", response)
         if response.finish_reason != "stop":
-            raise RunnerLLMResponseError("incomplete_response")
+            raise RunnerLLMResponseError("incomplete_response", response)
         return response

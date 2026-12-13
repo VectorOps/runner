@@ -139,6 +139,52 @@ async def test_completed_assessment_survives_interruption_before_authorization(
             await history.aclose()
 
 
+async def test_invalid_reply_is_visible_in_step_event_and_persisted_history(
+    workspace: Path, execution_probe: ExecutionProbe
+) -> None:
+    raw_reply = '  "ASK"\n'
+    with patch.object(
+        RunnerLLM, "generate", AsyncMock(return_value=safety.response(raw_reply))
+    ) as generate:
+        async with client.embedded(workspace) as connection:
+            await connection.set_configuration(
+                "tools.safety", {"enabled": True, "record_reply": True}, permanent=True
+            )
+            await connection.subscribe()
+            accepted = await connection.start(
+                protocol.Start(reference="safety:main", idempotency_key="start")
+            )
+            async with asyncio.timeout(5):
+                while True:
+                    packet = await connection.next_event()
+                    step = packet.event.get("step")
+                    if isinstance(step, dict) and "safety_assessment" in step:
+                        break
+            assert step["safety_assessment"]["reviewer_reply"] == {
+                "text_blocks": [raw_reply],
+                "truncated": False,
+            }
+            await settled(connection, accepted.execution_id)
+    generate.assert_awaited_once()
+    async with client.embedded(workspace) as connection:
+        page = await connection.history(
+            history_query.HistoryQuery(execution_id=accepted.execution_id)
+        )
+    saved = next(item.step for item in page.items if item.step.id == step["id"])
+    assert (
+        saved.safety_assessment
+        == models.WorkflowStep.model_validate(step).safety_assessment
+    )
+    assert saved.safety_assessment is not None
+    assert saved.safety_assessment.diagnostic == "invalid_text"
+    assert not saved.safety_assessment.approved
+    assert saved.outcome.kind == "completed"
+    result = connect.ToolResultMessage.model_validate(saved.outcome.result)
+    assert result.is_error
+    assert raw_reply.strip() not in result.content[0].text
+    assert execution_probe.calls == []
+
+
 @pytest.mark.parametrize("human_approves", [True, False])
 async def test_model_abstention_and_pending_human_confirmation_survive_restart(
     workspace: Path, execution_probe: ExecutionProbe, human_approves: bool
